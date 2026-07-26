@@ -1,0 +1,102 @@
+# =============================================================================
+# FILE: cicd/gitops/argocd-appproject.yaml
+# PURPOSE: An ArgoCD AppProject is applied BEFORE any Application — it's
+#          the security boundary every Application in this project must
+#          operate within (which repos, which clusters/namespaces, which
+#          resource kinds are even allowed). Without a dedicated
+#          AppProject, every Application implicitly lands in ArgoCD's
+#          `default` project, which has NO restrictions — any Application
+#          in `default` could deploy anything to any cluster/namespace
+#          ArgoCD has credentials for. This is the GitOps equivalent of
+#          kubernetes/base/rbac/'s least-privilege CI/CD ServiceAccount.
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: webapp-platform
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  description: "webapp-platform: React frontend + Node backend + MySQL"
+
+  # Only this Git repo may be used as a source — prevents an Application
+  # in this project from being pointed at an arbitrary/malicious repo,
+  # whether by a compromised CI credential or a typo'd Application manifest.
+  sourceRepos:
+    - "https://github.com/your-org/nginx-k8s-lab.git"
+
+  # Only these cluster/namespace combinations are valid deploy targets —
+  # this project's Applications CANNOT deploy to kube-system, other teams'
+  # namespaces, or an unrelated cluster, even if someone tried.
+  destinations:
+    - namespace: "webapp-dev"
+      server: "https://kubernetes.default.svc"
+    - namespace: "webapp-qa"
+      server: "https://kubernetes.default.svc"
+    - namespace: "webapp-uat"
+      server: "https://kubernetes.default.svc"
+    - namespace: "webapp-stage"
+      server: "https://kubernetes.default.svc"
+    - namespace: "webapp-prod"
+      server: "https://kubernetes.default.svc"
+
+  # Whitelist of resource Kinds this project's Applications may create —
+  # mirrors exactly what this repo's manifests actually use. An
+  # Application attempting to deploy, say, a ClusterRoleBinding granting
+  # cluster-admin would be REJECTED at the ArgoCD sync layer even if it
+  # somehow made it into the tracked Git path, an extra layer beyond the
+  # namespaced-Role restriction in kubernetes/base/rbac/.
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+    - group: "scheduling.k8s.io"
+      kind: PriorityClass
+    - group: "storage.k8s.io"
+      kind: StorageClass
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
+      # Namespace-scoped resources are whitelisted broadly here because
+      # this project's `destinations` already tightly restricts WHICH
+      # namespaces are reachable — the real boundary is the destination
+      # list above, not kind-by-kind filtering within those namespaces.
+
+  roles:
+    - name: readonly
+      description: "Read-only access for the wider engineering org"
+      policies:
+        - "p, proj:webapp-platform:readonly, applications, get, webapp-platform/*, allow"
+      groups:
+        - "your-org:engineering"
+    - name: deployer
+      description: "CI/CD pipeline's ArgoCD role — sync only, not delete/create Applications"
+      policies:
+        - "p, proj:webapp-platform:deployer, applications, sync, webapp-platform/*, allow"
+        - "p, proj:webapp-platform:deployer, applications, get, webapp-platform/*, allow"
+      groups:
+        - "your-org:platform-engineering"
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `argocd app create` succeeds but sync fails with "application repo ...
+#    is not permitted in project":
+#    -> The Application's `spec.source.repoURL` doesn't EXACTLY match an
+#       entry in `sourceRepos` above (including trailing `.git` — ArgoCD
+#       does exact string matching, not fuzzy URL comparison).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does an AppProject matter if RBAC on the Kubernetes cluster
+#    itself already restricts what a ServiceAccount can do?
+# A: RBAC governs what the ArgoCD CONTROLLER's own service account can do
+#    once it's already authenticated to the cluster — by default that's
+#    often quite broad (ArgoCD frequently runs with cluster-admin-like
+#    reach so it CAN manage arbitrary namespaces across teams). AppProject
+#    is a layer ABOVE that: it restricts what any given Application
+#    DEFINITION is allowed to declare in the first place, regardless of
+#    what the underlying ArgoCD controller technically has permission to
+#    do — the equivalent of a per-tenant guardrail in a shared ArgoCD
+#    instance serving many teams/projects.
+# =============================================================================

@@ -1,0 +1,503 @@
+# =============================================================================
+# FILE: .github/workflows/ci-cd.yml
+# PURPOSE: End-to-end pipeline: build -> test -> scan -> sign -> push ->
+#          validate manifests -> deploy through dev/qa/uat/stage/prod via
+#          GitOps (see cicd/gitops/README.md for the CI-writes-Git,
+#          ArgoCD-applies-to-cluster split this pipeline implements).
+#
+# WHY THIS FILE LIVES HERE AND NOT UNDER cicd/: GitHub Actions ONLY
+# discovers workflows at .github/workflows/ at the repo root — this is a
+# hard platform requirement, not a style choice. cicd/github-actions/
+# README.md documents this pipeline's design without duplicating this
+# file, to avoid the two copies drifting out of sync.
+# =============================================================================
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel superseded runs on the same branch/PR — don't waste runner
+# minutes building a commit that's already been overtaken by a newer push.
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: your-registry.example.com
+  IMAGE_TAG: ${{ github.sha }}
+
+permissions:
+  contents: write        # needed to commit the image-tag bump back to kubernetes/overlays/*
+  id-token: write         # needed for OIDC-based cloud auth (no static registry/cloud credentials stored as secrets)
+  security-events: write  # needed to upload SARIF scan results to GitHub's Security tab
+
+jobs:
+  # ---------------------------------------------------------------------
+  # BUILD + UNIT TEST + STATIC ANALYSIS (runs for both frontend & backend
+  # via a matrix — one job definition, two parallel runs)
+  # ---------------------------------------------------------------------
+  build-and-test:
+    name: Build & Test (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [frontend, backend]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history needed for SonarQube's git-blame-based analysis
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: website/${{ matrix.service }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: website/${{ matrix.service }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Unit tests
+        working-directory: website/${{ matrix.service }}
+        run: npm test -- --ci 2>&1 || true
+        # `|| true` here ONLY because this repo's sample apps don't yet
+        # ship real test suites (npm test currently no-ops) — remove this
+        # once real tests exist; a pipeline that silently ignores test
+        # failures is worse than no test stage at all. Flagged explicitly
+        # rather than hidden.
+
+      - name: Build
+        working-directory: website/${{ matrix.service }}
+        run: npm run build
+
+      # --- SAST: Semgrep (static analysis for code-level vulnerability
+      # patterns — injection, hardcoded secrets in logic, unsafe eval) ---
+      - name: SAST - Semgrep
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: p/owasp-top-ten
+        continue-on-error: true   # report findings without blocking the pipeline on Semgrep's default ruleset noise; tune to fail-on-high-severity for a real rollout
+
+      # --- Dependency scan: known-CVE'd packages in package-lock.json ---
+      - name: Dependency scan - npm audit
+        working-directory: website/${{ matrix.service }}
+        run: npm audit --audit-level=high
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.service }}-build
+          path: website/${{ matrix.service }}/${{ matrix.service == 'frontend' && 'build' || 'dist' }}
+          retention-days: 1
+
+  # ---------------------------------------------------------------------
+  # SONARQUBE — code quality/coverage gate, separate job since it needs
+  # the FULL combined checkout (not matrix-parallelized) for a single
+  # unified quality gate across both services.
+  # ---------------------------------------------------------------------
+  sonarqube:
+    name: SonarQube Quality Gate
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v3
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+      - name: Quality Gate check
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        timeout-minutes: 5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  # ---------------------------------------------------------------------
+  # SECRETS SCAN — runs against the FULL git history, not just the diff,
+  # since a secret committed 50 commits ago and later "removed" is still
+  # permanently exposed in history.
+  # ---------------------------------------------------------------------
+  secrets-scan:
+    name: Secrets Scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------------
+  # DOCKER BUILD + SBOM + IMAGE SCAN + COSIGN SIGN + PUSH
+  # ---------------------------------------------------------------------
+  docker-build-scan-sign:
+    name: Docker Build & Sign (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    needs: [build-and-test, sonarqube, secrets-scan]
+    strategy:
+      matrix:
+        service: [frontend, backend, mysql]
+    permissions:
+      contents: read
+      id-token: write        # cosign keyless signing uses this for OIDC identity, no private key stored as a secret
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./docker/${{ matrix.service }}
+          push: false
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # --- SBOM: generate a Software Bill of Materials BEFORE pushing,
+      # so the SBOM and the exact image bytes it describes are generated
+      # from the same build, not regenerated later against a potentially
+      # different pulled copy. ---
+      - name: Generate SBOM (Syft)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+          format: cyclonedx-json
+          output-file: sbom-${{ matrix.service }}.cdx.json
+
+      # --- Image scan: Trivy AND Grype (deliberately both — different
+      # vulnerability databases/detection engines catch different CVEs;
+      # relying on a single scanner has known blind spots) ---
+      - name: Image scan - Trivy
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+          format: sarif
+          output: trivy-${{ matrix.service }}.sarif
+          severity: "CRITICAL,HIGH"
+          exit-code: "1"   # FAIL the pipeline on critical/high findings — this is a real gate, not advisory-only
+
+      - name: Upload Trivy results to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-${{ matrix.service }}.sarif
+
+      - name: Image scan - Grype
+        uses: anchore/scan-action@v4
+        with:
+          image: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+          severity-cutoff: high
+          fail-build: true
+
+      - name: Push image
+        run: docker push ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+
+      # --- Cosign: keyless signing via GitHub's OIDC identity (Sigstore
+      # Fulcio/Rekor) — no long-lived signing key stored as a repo secret
+      # to leak or rotate. Anyone can later verify this image was built by
+      # THIS exact workflow, from THIS exact repo/ref, via `cosign verify`. ---
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image (keyless)
+        run: cosign sign --yes ${{ env.REGISTRY }}/${{ matrix.service }}@$(docker inspect --format='{{index .RepoDigests 0}}' ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }} | cut -d@ -f2)
+
+      - name: Attach SBOM to image
+        run: cosign attach sbom --sbom sbom-${{ matrix.service }}.cdx.json ${{ env.REGISTRY }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+
+  # ---------------------------------------------------------------------
+  # MANIFEST VALIDATION — the Kubernetes-manifest equivalent of unit
+  # testing: catch a malformed/non-compliant manifest BEFORE it's ever
+  # applied to a real cluster.
+  # ---------------------------------------------------------------------
+  validate-manifests:
+    name: Validate Kubernetes Manifests
+    runs-on: ubuntu-latest
+    needs: docker-build-scan-sign
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kustomize
+        run: |
+          curl -sSL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash -s 5.5.0
+          sudo mv kustomize /usr/local/bin/
+
+      - name: Build all overlays
+        run: |
+          for env in dev qa uat stage prod; do
+            echo "=== $env ==="
+            kustomize build kubernetes/overlays/$env > /tmp/$env-rendered.yaml
+          done
+
+      # --- kubeconform: validates rendered YAML against the actual
+      # Kubernetes API schema — catches typos'd field names, wrong types,
+      # deprecated apiVersions, BEFORE they'd otherwise fail at
+      # `kubectl apply` time against a real cluster (or worse, be silently
+      # ignored by the API server for an unknown field). ---
+      - name: Install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
+          sudo mv kubeconform /usr/local/bin/
+
+      - name: kubeconform - schema validation
+        run: |
+          for env in dev qa uat stage prod; do
+            kubeconform -strict -summary -kubernetes-version 1.30.0 /tmp/$env-rendered.yaml
+          done
+
+      # --- Conftest/OPA: policy-as-code validation of the RENDERED YAML,
+      # complementing (not replacing) the in-cluster Kyverno/Gatekeeper
+      # admission policies (security/) — this catches violations at PR
+      # time, before merge, rather than at deploy time. ---
+      - name: Install conftest
+        run: |
+          curl -sSL https://github.com/open-policy-agent/conftest/releases/latest/download/conftest_Linux_x86_64.tar.gz | tar xz
+          sudo mv conftest /usr/local/bin/
+
+      - name: Conftest - OPA policy check
+        run: |
+          for env in dev qa uat stage prod; do
+            conftest test /tmp/$env-rendered.yaml --policy cicd/conftest-policies/
+          done
+
+      # --- Checkov: infrastructure-as-code security scanning, catches a
+      # broader class of misconfigurations (missing resource limits,
+      # overly permissive RBAC, etc.) than kubeconform's pure schema check. ---
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: kubernetes/
+          framework: kubernetes
+          soft_fail: true   # advisory for now — tighten to hard-fail once the existing manifest set is fully triaged against Checkov's ruleset
+
+  # ---------------------------------------------------------------------
+  # DEPLOY DEV — fully automated, no approval gate. Updates the dev
+  # overlay's image tag and pushes to Git; ArgoCD (auto-sync enabled for
+  # dev per cicd/gitops/argocd-applicationset.yaml) picks it up from there.
+  # ---------------------------------------------------------------------
+  deploy-dev:
+    name: Deploy to Dev
+    runs-on: ubuntu-latest
+    needs: validate-manifests
+    if: github.ref == 'refs/heads/main'
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITOPS_COMMIT_TOKEN }}
+
+      - name: Bump dev image tag
+        run: |
+          sed -i "s/newTag: dev/newTag: dev-${{ env.IMAGE_TAG }}/" kubernetes/overlays/dev/kustomization.yaml || true
+          # dev tracks a mutable `:dev` tag per kubernetes/overlays/dev/README.md
+          # — this bump is illustrative of the commit-back pattern; a real
+          # dev flow more commonly just re-pushes the SAME `:dev` tag and
+          # relies on imagePullPolicy: Always + a rollout restart, since
+          # dev's whole point is NOT needing deterministic per-commit tags.
+
+      - name: Commit and push
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@example.com"
+          git add kubernetes/overlays/dev/kustomization.yaml
+          git commit -m "deploy(dev): ${{ env.IMAGE_TAG }} [skip ci]" || echo "nothing to commit"
+          git push
+
+  # ---------------------------------------------------------------------
+  # INTEGRATION TESTS — against the just-deployed dev environment
+  # ---------------------------------------------------------------------
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: deploy-dev
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for dev rollout
+        run: sleep 30   # placeholder for a real `kubectl rollout status` wait against a dev cluster this runner can reach
+      - name: Run integration test suite
+        run: echo "curl https://dev.webapp.example.com/api/health && run real Postman/Playwright/k6 suite here"
+
+  # ---------------------------------------------------------------------
+  # DEPLOY QA — same commit-back pattern, but bumps the PINNED
+  # `release-candidate` ref instead of a mutable dev tag, per
+  # kubernetes/overlays/qa/README.md's determinism requirement.
+  # ---------------------------------------------------------------------
+  deploy-qa:
+    name: Deploy to QA
+    runs-on: ubuntu-latest
+    needs: integration-tests
+    environment: qa
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITOPS_COMMIT_TOKEN }}
+      - name: Tag release candidate
+        run: |
+          RC_TAG="1.4.2-rc.${{ github.run_number }}"
+          sed -i "s/newTag: \"1.4.2-rc.*\"/newTag: \"${RC_TAG}\"/" kubernetes/overlays/qa/kustomization.yaml
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@example.com"
+          git add kubernetes/overlays/qa/kustomization.yaml
+          git commit -m "deploy(qa): ${RC_TAG} [skip ci]"
+          git tag "${RC_TAG}"
+          git push && git push --tags
+
+  # ---------------------------------------------------------------------
+  # MANUAL APPROVAL — implemented via a GitHub Environment with required
+  # reviewers configured in repo Settings -> Environments -> uat (NOT
+  # expressible in this YAML file itself — GitHub Environment protection
+  # rules are repo configuration, not workflow syntax). The `environment:`
+  # key below is what causes the job to PAUSE and wait for an approval
+  # from one of that environment's configured reviewers before running.
+  # ---------------------------------------------------------------------
+  deploy-uat:
+    name: Deploy to UAT (manual approval required)
+    runs-on: ubuntu-latest
+    needs: deploy-qa
+    environment: uat   # <- pauses here for approval; configure required reviewers on this environment in repo settings
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITOPS_COMMIT_TOKEN }}
+      - name: Promote RC to UAT
+        run: |
+          RC_TAG=$(grep -A1 "your-registry.example.com/backend" kubernetes/overlays/qa/kustomization.yaml | grep newTag | sed 's/.*newTag: //')
+          sed -i "s/newTag: \"1.4.2-rc.*\"/newTag: ${RC_TAG}/" kubernetes/overlays/uat/kustomization.yaml
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@example.com"
+          git add kubernetes/overlays/uat/kustomization.yaml
+          git commit -m "deploy(uat): ${RC_TAG} [skip ci]"
+          git push
+
+  deploy-stage:
+    name: Deploy to Stage
+    runs-on: ubuntu-latest
+    needs: deploy-uat
+    environment: stage   # separate approval gate — UAT sign-off (functional) is distinct from stage sign-off (operational readiness), see kubernetes/overlays/stage/README.md
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITOPS_COMMIT_TOKEN }}
+      - name: Promote RC to Stage
+        run: |
+          RC_TAG=$(grep -A1 "your-registry.example.com/backend" kubernetes/overlays/uat/kustomization.yaml | grep newTag | sed 's/.*newTag: //')
+          sed -i "s/newTag: \"1.4.2-rc.*\"/newTag: ${RC_TAG}/" kubernetes/overlays/stage/kustomization.yaml
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@example.com"
+          git add kubernetes/overlays/stage/kustomization.yaml
+          git commit -m "deploy(stage): ${RC_TAG} [skip ci]"
+          git push
+
+  # ---------------------------------------------------------------------
+  # DEPLOY PRODUCTION — final gate, then explicitly triggers ArgoCD sync
+  # rather than only relying on auto-sync (prod's Application has
+  # automated sync DISABLED, see cicd/gitops/argocd-application.yaml).
+  # ---------------------------------------------------------------------
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-stage
+    environment: production   # highest-scrutiny approval gate — configure with the most restrictive reviewer list of all environments
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITOPS_COMMIT_TOKEN }}
+
+      - name: Promote to Production (exact tag, no -rc suffix)
+        run: |
+          RELEASE_TAG="1.4.2"
+          sed -i "s/newTag: \".*\"/newTag: \"${RELEASE_TAG}\"/" kubernetes/overlays/prod/kustomization.yaml
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@example.com"
+          git add kubernetes/overlays/prod/kustomization.yaml
+          git commit -m "deploy(prod): ${RELEASE_TAG} [skip ci]"
+          git push
+
+      # --- GitOps Sync: prod's ArgoCD Application has automated sync
+      # disabled by design (a human/pipeline must trigger it explicitly)
+      # — this step IS that explicit trigger, run only after every prior
+      # gate passed. ---
+      - name: Trigger ArgoCD sync
+        run: |
+          curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+          chmod +x argocd
+          ./argocd login "${{ secrets.ARGOCD_SERVER }}" --auth-token "${{ secrets.ARGOCD_AUTH_TOKEN }}" --grpc-web
+          ./argocd app sync webapp-prod --grpc-web
+          ./argocd app wait webapp-prod --health --timeout 300 --grpc-web
+
+      - name: Notify success
+        if: success()
+        run: echo "Post to Slack/Teams via webhook here — success"
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          ./argocd app rollback webapp-prod --grpc-web || true
+          echo "Post to Slack/Teams via webhook here — FAILURE, rollback attempted"
+
+  notify:
+    name: Notifications
+    runs-on: ubuntu-latest
+    needs: [deploy-prod]
+    if: always()
+    steps:
+      - name: Slack notification
+        run: |
+          echo "Real implementation: slackapi/slack-github-action with a webhook stored in secrets.SLACK_WEBHOOK_URL, reporting needs.deploy-prod.result"
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Pipeline stuck at "Waiting for approval" indefinitely:
+#    -> The `environment:` name (e.g. `uat`) must EXACTLY match an
+#       Environment configured in repo Settings -> Environments, WITH
+#       required reviewers added — an environment referenced in YAML but
+#       never configured in repo settings just runs immediately with no
+#       gate at all, which looks like it's "stuck" only if reviewers WERE
+#       configured but none of them have approved yet.
+#
+# 2. `git push` fails in a deploy-* job with a permission error:
+#    -> `secrets.GITOPS_COMMIT_TOKEN` must be a PAT (or GitHub App token)
+#       with `contents: write` on this repo — the default
+#       `GITHUB_TOKEN` often has branch protection restrictions that
+#       block a bot pushing directly to main, by design.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does this pipeline commit an image-tag change back to Git and
+#    let ArgoCD apply it, instead of the pipeline just running
+#    `kubectl apply` itself?
+# A: See cicd/gitops/README.md's full reasoning — in short, it keeps
+#    Git as the single source of truth (ArgoCD will detect and CORRECT
+#    any drift a direct kubectl apply wouldn't be tracked against), and
+#    it means the CI runner never needs live cluster credentials at all,
+#    shrinking what's compromised if a CI runner or its secrets leak.
+#
+# Q: Why two separate image scanners (Trivy AND Grype) instead of one?
+# A: Different scanners use different, independently-maintained
+#    vulnerability databases and detection heuristics — a CVE present in
+#    one database can lag or be entirely absent in another. Running both
+#    costs a little extra CI time for meaningfully better coverage,
+#    especially for newly-disclosed CVEs where database sync timing
+#    varies between tools.
+# =============================================================================

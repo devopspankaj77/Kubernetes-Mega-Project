@@ -1,0 +1,71 @@
+# =============================================================================
+# FILE: security/opa-gatekeeper/disallow-host-namespaces.yaml
+# PURPOSE: Blocks hostNetwork/hostPID/hostIPC — a pod using any of these
+#          shares the NODE's network/process/IPC namespace instead of
+#          getting its own isolated one, which can see/interact with every
+#          OTHER pod and process on that node. Pod Security Standards'
+#          "restricted" profile (Namespace/namespace.yaml) already blocks
+#          this too — this file exists specifically to demonstrate the
+#          Gatekeeper/Rego mechanics for a security-critical rule, as the
+#          spec asked for a worked OPA example beyond just labels.
+# =============================================================================
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sblockhostnamespace
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sBlockHostNamespace
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sblockhostnamespace
+
+        violation[{"msg": msg}] {
+          input.review.object.spec.hostNetwork == true
+          msg := "hostNetwork is not permitted"
+        }
+        violation[{"msg": msg}] {
+          input.review.object.spec.hostPID == true
+          msg := "hostPID is not permitted"
+        }
+        violation[{"msg": msg}] {
+          input.review.object.spec.hostIPC == true
+          msg := "hostIPC is not permitted"
+        }
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sBlockHostNamespace
+metadata:
+  name: block-host-namespaces
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  enforcementAction: deny    # unlike the labels example, this one is safe to hard-enforce immediately — no legitimate workload in this repo needs host namespace access
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+    namespaces: ["webapp-prod"]
+
+# =============================================================================
+# TROUBLESHOOTING / INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# See require-labels-constrainttemplate.yaml for the shared
+# ConstraintTemplate/Constraint apply-ordering gotcha.
+#
+# Q: Why is this constraint safe to set enforcementAction: deny
+#    immediately, while the labels constraint used dryrun first?
+# A: Risk-based rollout: NO workload in this entire repo legitimately
+#    needs hostNetwork/hostPID/hostIPC (they're needed only for
+#    node-level tooling like CNI plugins or node-monitoring DaemonSets,
+#    not application pods), so there's negligible risk of this constraint
+#    blocking something legitimate — hard-enforcing immediately is
+#    appropriate. The labels requirement, by contrast, could plausibly
+#    catch pre-existing resources someone forgot to label, which is why
+#    that one starts in audit mode to see the actual blast radius first.
+# =============================================================================

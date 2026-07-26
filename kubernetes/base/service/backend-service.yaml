@@ -1,0 +1,45 @@
+# =============================================================================
+# FILE: kubernetes/base/service/backend-service.yaml
+# PURPOSE: Internal-only virtual IP for the backend API. Never exposed
+#          directly outside the cluster — reached only via the Ingress's
+#          /api path rule, which proxies to this Service.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: backend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Ingress returns 502 for /api/* but `kubectl get pods` shows backend
+#    Running:
+#    -> Check `kubectl get endpoints backend` — Running != Ready. A pod
+#       failing readinessProbe (e.g. /readyz failing because MySQL is
+#       unreachable) is Running but has NO endpoint entry, which is exactly
+#       what produces a 502 at the Ingress/Service layer while `kubectl get
+#       pods` looks fine.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why is this Service ClusterIP instead of NodePort?
+# A: NodePort exposes the Service on every cluster node's IP at a static
+#    port (30000-32767 range), reachable from OUTSIDE the cluster without
+#    going through the Ingress's TLS termination, WAF rules, or path
+#    routing — effectively a second, unmanaged front door into an internal
+#    API. ClusterIP keeps it reachable only from inside the cluster
+#    network, with the Ingress as the sole, deliberately-configured
+#    external entry point.
+# =============================================================================

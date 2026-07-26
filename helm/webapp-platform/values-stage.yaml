@@ -1,0 +1,35 @@
+# =============================================================================
+# FILE: helm/webapp-platform/values-stage.yaml
+# PURPOSE: Stage overrides — mirrors kubernetes/overlays/stage/kustomization
+#          .yaml. Deliberately close to values.yaml's own defaults (prod
+#          shape) — only the HPA ceiling and namespace/host actually change,
+#          same "resources stay prod-sized so bugs surface here first"
+#          philosophy as the Kustomize overlay.
+# USAGE: helm install webapp-stage . -f values.yaml -f values-stage.yaml -n webapp-stage --create-namespace
+# =============================================================================
+global:
+  namespace: webapp-stage
+
+frontend:
+  image:
+    tag: "1.4.2-rc.3"
+  autoscaling:
+    maxReplicas: 6
+  runtimeConfig:
+    environment: stage
+
+backend:
+  image:
+    tag: "1.4.2-rc.3"
+  autoscaling:
+    maxReplicas: 8
+
+mysql:
+  image:
+    tag: "1.4.2-rc.3"
+  persistence:
+    size: 30Gi
+
+ingress:
+  host: stage.webapp.example.com
+  clusterIssuer: letsencrypt-prod

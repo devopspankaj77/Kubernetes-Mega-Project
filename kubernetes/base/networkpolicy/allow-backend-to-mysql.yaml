@@ -1,0 +1,63 @@
+# =============================================================================
+# FILE: kubernetes/base/networkpolicy/allow-backend-to-mysql.yaml
+# PURPOSE: The single most important NetworkPolicy in this app: ONLY the
+#          backend may reach MySQL on port 3306. Nothing else in the
+#          cluster — not even the frontend — can open a connection to the
+#          database directly. This is defense in depth: even if an
+#          attacker compromises the frontend or an unrelated pod, they
+#          cannot reach the database over the network, regardless of
+#          whether they have valid credentials.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backend-to-mysql
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: backend
+      ports:
+        - protocol: TCP
+          port: 3306
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Backend pod's /readyz starts failing right after this policy is
+#    applied ("database query failed"):
+#    -> Verify the backend Deployment's pod label is EXACTLY
+#       app.kubernetes.io/name: backend (matching this policy's
+#       podSelector) — a label typo here is invisible until this exact
+#       moment, since without NetworkPolicy the connection would have
+#       worked regardless of labels.
+#
+# 2. A debug/admin pod (e.g. a temporary `kubectl run mysql-client
+#    --rm -it`) can't reach MySQL even with correct credentials:
+#    -> Working as intended. Temporarily add a scoped, TIME-LIMITED
+#       NetworkPolicy allowing a specifically-labeled debug pod, then
+#       remove it — never permanently loosen this policy for convenience.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why is restricting database network access at the NetworkPolicy layer
+#    valuable when MySQL already has its own user/password authentication?
+# A: Authentication (who you are) and network segmentation (what you can
+#    even attempt to talk to) are independent, complementary layers.
+#    Credentials can leak (a misconfigured ConfigMap, a logged connection
+#    string, a compromised pod reading its own mounted Secret) — if that
+#    happens, NetworkPolicy is what stops a random pod ELSEWHERE in the
+#    cluster from using those leaked credentials, because it can't even
+#    open a TCP connection to port 3306 in the first place. This is the
+#    "defense in depth" principle: no single control should be the only
+#    thing standing between an attacker and the data.
+# =============================================================================

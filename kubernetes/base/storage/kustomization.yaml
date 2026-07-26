@@ -1,0 +1,12 @@
+# =============================================================================
+# FILE: kubernetes/base/storage/kustomization.yaml
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - storageclass.yaml
+  - mysql-headless-service.yaml
+  - mysql-statefulset.yaml
+  # pv-pvc-static-example.yaml is a REFERENCE PATTERN, not wired into the
+  # default deploy — include it explicitly in an overlay if/when you add a
+  # service that actually needs static/RWX storage.

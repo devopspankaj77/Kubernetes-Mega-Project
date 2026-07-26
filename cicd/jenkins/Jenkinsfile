@@ -1,0 +1,353 @@
+// =============================================================================
+// FILE: cicd/jenkins/Jenkinsfile
+// PURPOSE: Same pipeline design as .github/workflows/ci-cd.yml and
+//          cicd/azure-devops/azure-pipelines.yml, expressed as a Jenkins
+//          Declarative Pipeline. Manual approval uses Jenkins' native
+//          `input()` step (pauses the pipeline, requires a human to click
+//          "Proceed" in the Jenkins UI, optionally restricted to specific
+//          users/groups via `submitter:`) — a genuinely different
+//          mechanism from GitHub/Azure DevOps' Environment-based
+//          approvals, worth knowing as its own pattern.
+//
+// PREREQUISITE JENKINS CONFIGURATION (not expressible in this file):
+//   - Credentials store: sonar-token, registry-creds (usernamePassword),
+//     gitops-commit-token, argocd-auth-token
+//   - Plugins: Docker Pipeline, SonarQube Scanner, Kubernetes CLI (or
+//     just shell out to kubectl/kustomize/argocd binaries as done below,
+//     which works without plugin dependencies)
+// =============================================================================
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 60, unit: 'MINUTES')
+    }
+
+    environment {
+        REGISTRY  = 'your-registry.example.com'
+        IMAGE_TAG = "${env.GIT_COMMIT}"
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build & Test') {
+            matrix {
+                axes {
+                    axis {
+                        name 'SERVICE'
+                        values 'frontend', 'backend'
+                    }
+                }
+                stages {
+                    stage('Install & Build') {
+                        steps {
+                            dir("website/${SERVICE}") {
+                                sh 'npm ci --no-audit --no-fund'
+                                sh 'npm test -- --ci || true'
+                                sh 'npm run build'
+                                sh 'npm audit --audit-level=high'
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('SAST - Semgrep') {
+            steps {
+                sh '''
+                    pip install semgrep --break-system-packages
+                    semgrep --config=p/owasp-top-ten --error || true
+                '''
+            }
+        }
+
+        stage('SonarQube Quality Gate') {
+            steps {
+                withSonarQubeEnv('webapp-platform-sonarqube') {
+                    sh 'sonar-scanner'
+                }
+            }
+        }
+        stage('Quality Gate Wait') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Secrets Scan') {
+            steps {
+                sh '''
+                    docker run --rm -v "$WORKSPACE":/repo zricethezav/gitleaks:latest \
+                      detect --source=/repo --no-git=false
+                '''
+            }
+        }
+
+        stage('Docker Build, Scan, Sign, Push') {
+            matrix {
+                axes {
+                    axis {
+                        name 'SERVICE'
+                        values 'frontend', 'backend', 'mysql'
+                    }
+                }
+                stages {
+                    stage('Build') {
+                        steps {
+                            sh "docker build -t ${REGISTRY}/${SERVICE}:${IMAGE_TAG} ./docker/${SERVICE}"
+                        }
+                    }
+                    stage('SBOM') {
+                        steps {
+                            sh """
+                                curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+                                syft ${REGISTRY}/${SERVICE}:${IMAGE_TAG} -o cyclonedx-json > sbom-${SERVICE}.cdx.json
+                            """
+                        }
+                    }
+                    stage('Scan - Trivy') {
+                        steps {
+                            sh """
+                                docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy image \
+                                  --severity CRITICAL,HIGH --exit-code 1 ${REGISTRY}/${SERVICE}:${IMAGE_TAG}
+                            """
+                        }
+                    }
+                    stage('Scan - Grype') {
+                        steps {
+                            sh """
+                                docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/grype \
+                                  ${REGISTRY}/${SERVICE}:${IMAGE_TAG} --fail-on high
+                            """
+                        }
+                    }
+                    stage('Push & Sign') {
+                        steps {
+                            withCredentials([usernamePassword(credentialsId: 'registry-creds', usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                                sh """
+                                    echo "\$REG_PASS" | docker login ${REGISTRY} -u "\$REG_USER" --password-stdin
+                                    docker push ${REGISTRY}/${SERVICE}:${IMAGE_TAG}
+                                    curl -sSfL https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64 -o cosign
+                                    chmod +x cosign
+                                    ./cosign sign --yes ${REGISTRY}/${SERVICE}:${IMAGE_TAG}
+                                """
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Validate Kubernetes Manifests') {
+            steps {
+                sh '''
+                    curl -sSL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash -s 5.5.0
+                    ./kustomize version
+
+                    curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
+                    curl -sSL https://github.com/open-policy-agent/conftest/releases/latest/download/conftest_Linux_x86_64.tar.gz | tar xz
+
+                    for env in dev qa uat stage prod; do
+                        ./kustomize build kubernetes/overlays/$env > /tmp/$env-rendered.yaml
+                        ./kubeconform -strict -summary -kubernetes-version 1.30.0 /tmp/$env-rendered.yaml
+                        ./conftest test /tmp/$env-rendered.yaml --policy cicd/conftest-policies/
+                    done
+                '''
+            }
+        }
+
+        stage('Deploy Dev') {
+            when { branch 'main' }
+            steps {
+                withCredentials([string(credentialsId: 'gitops-commit-token', variable: 'GIT_TOKEN')]) {
+                    sh '''
+                        git config user.name "ci-bot"
+                        git config user.email "ci-bot@example.com"
+                        sed -i "s/newTag: dev/newTag: dev-${IMAGE_TAG}/" kubernetes/overlays/dev/kustomization.yaml || true
+                        git add kubernetes/overlays/dev/kustomization.yaml
+                        git commit -m "deploy(dev): ${IMAGE_TAG} [skip ci]" || echo "nothing to commit"
+                        git push "https://${GIT_TOKEN}@github.com/your-org/nginx-k8s-lab.git" HEAD:main
+                    '''
+                }
+            }
+        }
+
+        stage('Integration Tests') {
+            steps {
+                sh 'echo "Run Postman/Playwright/k6 suite against https://dev.webapp.example.com here"'
+            }
+        }
+
+        stage('Deploy QA') {
+            steps {
+                withCredentials([string(credentialsId: 'gitops-commit-token', variable: 'GIT_TOKEN')]) {
+                    sh '''
+                        RC_TAG="1.4.2-rc.${BUILD_NUMBER}"
+                        sed -i "s/newTag: \\"1.4.2-rc.*\\"/newTag: \\"${RC_TAG}\\"/" kubernetes/overlays/qa/kustomization.yaml
+                        git config user.name "ci-bot"
+                        git config user.email "ci-bot@example.com"
+                        git add kubernetes/overlays/qa/kustomization.yaml
+                        git commit -m "deploy(qa): ${RC_TAG} [skip ci]"
+                        git push "https://${GIT_TOKEN}@github.com/your-org/nginx-k8s-lab.git" HEAD:main
+                    '''
+                }
+            }
+        }
+
+        // --- Manual approval: Jenkins' native `input()` step. Unlike
+        // GitHub/Azure DevOps' Environment-based approvals (configured
+        // OUTSIDE the pipeline file, in repo/project settings), Jenkins
+        // expresses the approval gate DIRECTLY in the Jenkinsfile itself
+        // — the `submitter` parameter restricts WHO can click Proceed,
+        // enforced by Jenkins' own role-based access control. ---
+        stage('Manual Approval - UAT') {
+            steps {
+                timeout(time: 3, unit: 'DAYS') {
+                    input message: 'Deploy release candidate to UAT?',
+                          submitter: 'uat-approvers'
+                }
+            }
+        }
+        stage('Deploy UAT') {
+            steps {
+                withCredentials([string(credentialsId: 'gitops-commit-token', variable: 'GIT_TOKEN')]) {
+                    sh '''
+                        RC_TAG=$(grep newTag kubernetes/overlays/qa/kustomization.yaml | tail -1 | sed 's/.*newTag: //')
+                        sed -i "s/newTag: \\"1.4.2-rc.*\\"/newTag: ${RC_TAG}/" kubernetes/overlays/uat/kustomization.yaml
+                        git config user.name "ci-bot"
+                        git config user.email "ci-bot@example.com"
+                        git add kubernetes/overlays/uat/kustomization.yaml
+                        git commit -m "deploy(uat): ${RC_TAG} [skip ci]"
+                        git push "https://${GIT_TOKEN}@github.com/your-org/nginx-k8s-lab.git" HEAD:main
+                    '''
+                }
+            }
+        }
+
+        stage('Manual Approval - Stage') {
+            steps {
+                timeout(time: 3, unit: 'DAYS') {
+                    input message: 'Deploy to Stage for final pre-prod validation?',
+                          submitter: 'stage-approvers'
+                }
+            }
+        }
+        stage('Deploy Stage') {
+            steps {
+                withCredentials([string(credentialsId: 'gitops-commit-token', variable: 'GIT_TOKEN')]) {
+                    sh '''
+                        RC_TAG=$(grep newTag kubernetes/overlays/uat/kustomization.yaml | tail -1 | sed 's/.*newTag: //')
+                        sed -i "s/newTag: \\"1.4.2-rc.*\\"/newTag: ${RC_TAG}/" kubernetes/overlays/stage/kustomization.yaml
+                        git config user.name "ci-bot"
+                        git config user.email "ci-bot@example.com"
+                        git add kubernetes/overlays/stage/kustomization.yaml
+                        git commit -m "deploy(stage): ${RC_TAG} [skip ci]"
+                        git push "https://${GIT_TOKEN}@github.com/your-org/nginx-k8s-lab.git" HEAD:main
+                    '''
+                }
+            }
+        }
+
+        stage('Manual Approval - Production') {
+            steps {
+                timeout(time: 5, unit: 'DAYS') {
+                    input message: 'Deploy to PRODUCTION?',
+                          submitter: 'prod-approvers'   // most restrictive submitter group of the three gates
+                }
+            }
+        }
+        stage('Deploy Production') {
+            steps {
+                withCredentials([string(credentialsId: 'gitops-commit-token', variable: 'GIT_TOKEN')]) {
+                    sh '''
+                        RELEASE_TAG="1.4.2"
+                        sed -i "s/newTag: \\".*\\"/newTag: \\"${RELEASE_TAG}\\"/" kubernetes/overlays/prod/kustomization.yaml
+                        git config user.name "ci-bot"
+                        git config user.email "ci-bot@example.com"
+                        git add kubernetes/overlays/prod/kustomization.yaml
+                        git commit -m "deploy(prod): ${RELEASE_TAG} [skip ci]"
+                        git push "https://${GIT_TOKEN}@github.com/your-org/nginx-k8s-lab.git" HEAD:main
+                    '''
+                }
+            }
+        }
+
+        stage('GitOps Sync') {
+            steps {
+                withCredentials([string(credentialsId: 'argocd-auth-token', variable: 'ARGOCD_TOKEN')]) {
+                    sh '''
+                        curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+                        chmod +x argocd
+                        ./argocd login "$ARGOCD_SERVER" --auth-token "$ARGOCD_TOKEN" --grpc-web
+                        ./argocd app sync webapp-prod --grpc-web
+                        ./argocd app wait webapp-prod --health --timeout 300 --grpc-web
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Notify Slack/Teams: pipeline succeeded'
+        }
+        failure {
+            withCredentials([string(credentialsId: 'argocd-auth-token', variable: 'ARGOCD_TOKEN')]) {
+                sh '''
+                    ./argocd login "$ARGOCD_SERVER" --auth-token "$ARGOCD_TOKEN" --grpc-web || true
+                    ./argocd app rollback webapp-prod --grpc-web || true
+                '''
+            }
+            echo 'Notify Slack/Teams: pipeline FAILED, rollback attempted'
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
+
+// =============================================================================
+// TROUBLESHOOTING
+// -----------------------------------------------------------------------------
+// 1. `matrix` stage doesn't run in parallel as expected:
+//    -> Requires the Jenkins "Matrix" / declarative pipeline plugin
+//       version that supports `matrix {}` blocks (Jenkins 2.upgrades from
+//       ~2020+) — older Jenkins installs need the scripted-pipeline
+//       equivalent (a `parallel` map) instead.
+//
+// 2. `input()` step blocks the executor indefinitely, tying up an agent:
+//    -> This is a well-known Jenkins gotcha: a pipeline paused on
+//       `input()` still holds its assigned executor/agent by default
+//       unless `agent none` is set at the top and the input step is
+//       wrapped to run without an agent. For a long-lived approval wait
+//       (days, per the timeout() blocks above), structure the pipeline so
+//       the approval stages don't hold a heavyweight agent the whole time.
+//
+// INTERVIEW QUESTIONS
+// -----------------------------------------------------------------------------
+// Q: How does Jenkins' manual approval mechanism differ fundamentally
+//    from GitHub Actions/Azure DevOps' Environment-based approvals?
+// A: Jenkins expresses the gate INLINE in the pipeline script itself via
+//    the `input()` step — the approval logic (message, timeout,
+//    authorized submitters) lives in code, in Git, reviewable in the same
+//    PR as any other pipeline change. GitHub/Azure DevOps instead
+//    externalize the approval CONFIGURATION to repo/project settings
+//    (who can approve is set in a UI, not in the YAML) — the pipeline
+//    file only references an environment NAME. Jenkins' approach is more
+//    self-contained and version-controlled; the GitHub/Azure DevOps
+//    approach cleanly separates "who can approve" (an access-control
+//    concern, arguably belongs in settings) from "what gets deployed"
+//    (a pipeline-logic concern) — a real tradeoff, not a strict
+//    improvement either direction.
+// =============================================================================

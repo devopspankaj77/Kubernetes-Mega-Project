@@ -1,0 +1,86 @@
+# =============================================================================
+# FILE: security/cert-manager-clusterissuer.yaml
+# PURPOSE: Referenced by kubernetes/base/ingress/ingress.yaml's
+#          `cert-manager.io/cluster-issuer: "letsencrypt-prod"` annotation.
+#          Without this object existing, that annotation is a dangling
+#          reference and the Ingress's TLS Secret is never populated.
+#
+# PREREQUISITE: cert-manager installed in-cluster:
+#   helm repo add jetstack https://charts.jetstack.io
+#   helm install cert-manager jetstack/cert-manager \
+#     -n cert-manager --create-namespace --set crds.enabled=true
+# =============================================================================
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: platform-team@example.com    # Let's Encrypt sends expiry/policy notices here — use a real, monitored mailbox
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key
+    solvers:
+      # HTTP-01 challenge: Let's Encrypt makes an HTTP request to
+      # http://<host>/.well-known/acme-challenge/<token> — requires the
+      # Ingress to be publicly reachable on port 80 (even though we
+      # force-redirect to HTTPS elsewhere; the ACME challenge itself must
+      # complete over plain HTTP first).
+      - http01:
+          ingress:
+            ingressClassName: nginx
+---
+# Staging issuer: use this FIRST when testing, to avoid Let's Encrypt's
+# production rate limits (5 certs/domain/week) during iteration —
+# staging certs aren't browser-trusted but validate the ENTIRE issuance
+# flow (DNS, HTTP-01 challenge routing, RBAC) identically to prod.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-staging
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  acme:
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+    email: platform-team@example.com
+    privateKeySecretRef:
+      name: letsencrypt-staging-account-key
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: nginx
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Certificate stuck in "pending", never issues:
+#    -> `kubectl describe certificate webapp-tls-cert -n webapp-prod` then
+#       `kubectl describe certificaterequest -n webapp-prod` then
+#       `kubectl describe order -n webapp-prod` then
+#       `kubectl describe challenge -n webapp-prod` — cert-manager's object
+#       chain (Certificate -> CertificateRequest -> Order -> Challenge) each
+#       layer down usually reveals the exact blocker (DNS not pointing at
+#       the Ingress IP yet, firewall blocking port 80, rate limit hit).
+#
+# 2. Hit Let's Encrypt's rate limit (5 certs per exact domain set per week):
+#    -> Switch the Ingress annotation to `letsencrypt-staging` while
+#       iterating, switch back to `letsencrypt-prod` only once the whole
+#       flow is confirmed working end-to-end via staging.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why maintain a staging AND production ClusterIssuer instead of just
+#    using production and being careful?
+# A: Let's Encrypt's production environment enforces a hard rate limit (5
+#    certificates per exact domain set per rolling week) specifically to
+#    prevent misconfigured automation from hammering it — a debugging loop
+#    (fix Ingress config, re-trigger issuance, discover another bug,
+#    repeat) can burn through that limit in under an hour and then lock
+#    you out of REAL certificate issuance for days. The staging
+#    environment has much higher limits and validates the identical
+#    HTTP-01/DNS-01 challenge flow, just issuing certs no browser trusts —
+#    the correct place to debug.
+# =============================================================================

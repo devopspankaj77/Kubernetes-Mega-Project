@@ -1,0 +1,59 @@
+# =============================================================================
+# FILE: kubernetes/base/configmap/frontend-configmap.yaml
+# PURPOSE: Runtime-injected config for the frontend. Because a React SPA is
+#          already compiled to static JS at build time, "config" here means
+#          a small runtime-config.json the app fetches at load, letting you
+#          change API endpoints per environment WITHOUT rebuilding the
+#          Docker image — critical for a real promotion pipeline where the
+#          exact same image is promoted dev -> qa -> uat -> stage -> prod.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-config
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: webapp-platform
+    app.kubernetes.io/component: config
+data:
+  runtime-config.json: |
+    {
+      "apiBaseUrl": "/api",
+      "environment": "prod",
+      "featureFlags": {
+        "showBetaBanner": false
+      }
+    }
+
+# =============================================================================
+# HOW THIS IS CONSUMED
+# -----------------------------------------------------------------------------
+# Mounted as a VOLUME (not envFrom) in the frontend Deployment at
+# /usr/share/nginx/html/runtime-config.json, alongside the static build.
+# The app fetches `/runtime-config.json` at startup — this is the standard
+# "build once, configure per-environment" pattern for SPAs, since baking
+# API_URL into the JS bundle at build time (via a bundler env var) would
+# require a SEPARATE image build per environment, breaking the core CI/CD
+# principle of promoting one immutable, already-scanned image through envs.
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Frontend shows stale runtime-config after a ConfigMap update:
+#    -> Unlike env vars, a volume-MOUNTED ConfigMap DOES sync to disk inside
+#       the pod automatically (kubelet syncs roughly every ~60s by default).
+#       But the BROWSER may have cached the old runtime-config.json — check
+#       nginx cache-control headers aren't caching that specific file
+#       (it should NOT be under the aggressively-cached /static/ path).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: How do you configure a static SPA differently per environment without
+#    rebuilding the image for each one?
+# A: Never bake environment-specific values into the JS bundle at build
+#    time. Instead, ship a small runtime-config.json (mounted from a
+#    per-environment ConfigMap/Kustomize overlay) that the app fetches on
+#    load — the same built artifact/image is promoted unchanged across
+#    dev/qa/uat/stage/prod, satisfying the "build once, deploy everywhere"
+#    principle central to auditable CI/CD.
+# =============================================================================

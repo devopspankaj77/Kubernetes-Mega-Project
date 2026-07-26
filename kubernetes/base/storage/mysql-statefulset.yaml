@@ -1,0 +1,265 @@
+# =============================================================================
+# FILE: kubernetes/base/storage/mysql-statefulset.yaml
+# PURPOSE: Runs MySQL as a StatefulSet (NOT a Deployment). Databases need:
+#          stable identity (mysql-0 is always mysql-0, even after a
+#          reschedule), stable per-pod storage (pod N always reattaches to
+#          ITS OWN PVC, never another pod's), and ordered, graceful
+#          start/stop — none of which a Deployment + shared PVC guarantees.
+# =============================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: webapp-platform
+    app.kubernetes.io/component: database
+spec:
+  serviceName: mysql-headless   # must match kubernetes/base/storage/mysql-headless-service.yaml
+  replicas: 1                    # single-primary MySQL; see README for HA/replication note
+  # Parallel pod management would start replicas simultaneously — bad for
+  # a DB where pod 0 (primary) must exist before any replica. OrderedReady
+  # (the default, made explicit here) starts 0, waits for Ready, then 1...
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mysql
+        app.kubernetes.io/part-of: webapp-platform
+    spec:
+      # --- Pod-level security context (Pod Security Standard: restricted) ---
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999          # mysql image's built-in `mysql` user
+        runAsGroup: 999
+        fsGroup: 999             # PVC volume files are group-owned by 999 on mount
+        fsGroupChangePolicy: OnRootMismatch   # avoid re-chowning a huge data volume on every restart
+        seccompProfile:
+          type: RuntimeDefault
+
+      priorityClassName: webapp-critical
+
+      # Spread the (eventual, if replicas>1) MySQL pods across different
+      # nodes so a single node failure can't take out every replica.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: mysql
+
+      # Init container fixes ownership on a freshly-provisioned, empty PVC
+      # BEFORE the main container starts as non-root — a fresh cloud disk
+      # is root-owned by default, and a non-root mysql process can't chown
+      # it itself.
+      initContainers:
+        - name: fix-permissions
+          image: busybox:1.36.1
+          command:
+            - sh
+            - -c
+            - |
+              chown -R 999:999 /var/lib/mysql
+              chmod 700 /var/lib/mysql
+          securityContext:
+            runAsNonRoot: false   # this ONE init container must run as root to chown; the main container never does
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "FOWNER"]   # minimum capability needed, not full root
+          volumeMounts:
+            - name: mysql-data
+              mountPath: /var/lib/mysql
+
+      containers:
+        - name: mysql
+          # Built by docker/mysql/Dockerfile in CI, pushed to your registry,
+          # scanned + signed. Never reference `mysql:8.4.2` directly here —
+          # always your own registry's image so the hardening layer +
+          # scan/sign provenance applies.
+          image: your-registry.example.com/mysql-app:1.4.2
+          imagePullPolicy: IfNotPresent
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false   # MySQL writes temp files outside /var/lib/mysql (e.g. /tmp); true root-fs would need extra emptyDir mounts for those paths
+            capabilities:
+              drop: ["ALL"]
+
+          ports:
+            - name: mysql
+              containerPort: 3306
+
+          envFrom:
+            - secretRef:
+                name: mysql-secret
+
+          # --- Probes: three DIFFERENT questions, three DIFFERENT actions ---
+          startupProbe:
+            # Gives MySQL up to 5*30=150s to complete first-time init
+            # (running docker-entrypoint-initdb.d/ scripts on an empty
+            # volume can take a while). Liveness/readiness are DISABLED
+            # until this succeeds once, so slow first boot never gets
+            # liveness-killed mid-initialization.
+            exec:
+              command: ["mysqladmin", "ping", "-h", "127.0.0.1"]
+            failureThreshold: 30
+            periodSeconds: 5
+          livenessProbe:
+            # "Is mysqld alive" — a hung/deadlocked process gets restarted.
+            exec:
+              command: ["mysqladmin", "ping", "-h", "127.0.0.1"]
+            initialDelaySeconds: 0   # startupProbe already covers cold start
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            # "Can it actually serve a query" — stricter than liveness;
+            # removed from the Service endpoints (not restarted) if this
+            # fails, e.g. during a long-running ALTER TABLE.
+            exec:
+              command:
+                - sh
+                - -c
+                - "mysql -h 127.0.0.1 -u root -p\"$MYSQL_ROOT_PASSWORD\" -e 'SELECT 1'"
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+
+          volumeMounts:
+            - name: mysql-data
+              mountPath: /var/lib/mysql
+            - name: mysql-config
+              mountPath: /etc/mysql/conf.d/overrides.cnf
+              subPath: overrides.cnf
+              readOnly: true
+
+          # Graceful shutdown: on SIGTERM, mysqld itself handles clean
+          # shutdown (flushing InnoDB buffers) reasonably well, but we give
+          # it a generous grace period below rather than relying purely on
+          # a preStop hook, since an in-flight COMMIT mid-shutdown is worse
+          # than a few extra seconds of drain time.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]   # let in-flight connections finish briefly before SIGTERM propagates
+
+        # --- Metrics sidecar: closes the gap flagged in
+        # kubernetes/base/servicemonitor/mysql-servicemonitor.yaml. Talks to
+        # mysqld over localhost (same Pod network namespace) and exposes
+        # Prometheus-format /metrics on its own port, scraped via
+        # mysql-headless-service.yaml's `metrics` port. ---
+        - name: mysqld-exporter
+          image: prom/mysqld-exporter:v0.15.1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_ROOT_PASSWORD
+            # DATA_SOURCE_NAME format: user:password@(host:port)/
+            - name: DATA_SOURCE_NAME
+              value: "root:$(MYSQL_ROOT_PASSWORD)@(127.0.0.1:3306)/"
+          ports:
+            - name: metrics
+              containerPort: 9104
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 15
+
+      terminationGracePeriodSeconds: 60   # generous — InnoDB shutdown checkpointing can take real time under load
+
+      volumes:
+        - name: mysql-config
+          configMap:
+            name: mysql-config
+
+  # --- Per-pod PVC template: THIS is how each StatefulSet replica gets its
+  # OWN dedicated volume (mysql-data-mysql-0, mysql-data-mysql-1, ...),
+  # unlike a Deployment where all replicas would need to share one PVC. ---
+  volumeClaimTemplates:
+    - metadata:
+        name: mysql-data
+        labels:
+          app.kubernetes.io/name: mysql
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: webapp-fast-ssd   # from kubernetes/base/storage/storageclass.yaml
+        resources:
+          requests:
+            storage: 50Gi
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Pod mysql-0 CrashLoopBackOff with permission errors in logs:
+#    -> The fix-permissions init container didn't run, or PVC's fsGroup
+#       mismatch. Check `kubectl logs mysql-0 -c fix-permissions`.
+#
+# 2. Scaling replicas: 1 -> 3 doesn't create a working MySQL cluster:
+#    -> THIS IS EXPECTED AND CORRECT. A vanilla MySQL StatefulSet with
+#       replicas>1 just creates independent, non-replicating MySQL
+#       instances (mysql-0, mysql-1, mysql-2 each with their OWN empty
+#       database) — StatefulSet gives you stable identity, not automatic
+#       database replication. Real MySQL HA needs either the MySQL
+#       Operator (Percona/Oracle) configuring InnoDB Group Replication, or
+#       an external managed DB (RDS/Cloud SQL/Azure Database for MySQL) —
+#       see docs/architecture.md for the production recommendation.
+#
+# 3. `kubectl delete pvc mysql-data-mysql-0` then re-deploy — data is gone:
+#    -> Expected: deleting a PVC deletes its data (subject to
+#       reclaimPolicy). This is also why storageclass.yaml uses
+#       reclaimPolicy: Retain — the underlying cloud disk survives even
+#       though the PVC binding doesn't, giving you a recovery path.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why StatefulSet instead of Deployment for a database?
+# A: Deployments treat all pod replicas as interchangeable and typically
+#    share nothing meaningful about identity; scaling down and back up can
+#    land a "new" pod anywhere with a fresh/shared volume. A StatefulSet
+#    guarantees: (1) stable, predictable pod names (mysql-0, not a random
+#    hash), (2) each ordinal gets its OWN PersistentVolumeClaim that
+#    follows it across rescheduling, (3) ordered, sequential
+#    start/stop/scaling. All three are non-negotiable for a database.
+#
+# Q: Does adding replicas to this StatefulSet give you MySQL high
+#    availability?
+# A: No — see troubleshooting item 2 above. StatefulSet solves the
+#    Kubernetes identity/storage problem, not the database replication
+#    problem; those are separate concerns solved by MySQL's own
+#    replication/group-replication features (or a purpose-built operator),
+#    layered ON TOP of a StatefulSet foundation.
+# =============================================================================

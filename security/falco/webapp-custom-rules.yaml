@@ -1,0 +1,163 @@
+# =============================================================================
+# FILE: security/falco/webapp-custom-rules.yaml
+# PURPOSE: Falco is fundamentally different from Kyverno/OPA Gatekeeper —
+#          those two are ADMISSION-time controls (block a bad manifest
+#          before it's ever scheduled). Falco is RUNTIME threat detection:
+#          it watches actual syscalls on running containers via eBPF/kernel
+#          module and alerts on suspicious BEHAVIOR that no admission
+#          policy could ever catch, because the manifest itself was
+#          perfectly compliant — the threat only appears once the
+#          container is running (a compromised dependency spawning a
+#          shell, a process reading /etc/shadow, unexpected outbound
+#          connections). These custom rules are ADDED ON TOP of Falco's
+#          large default ruleset, not a replacement for it.
+#
+# PREREQUISITE: Falco installed in-cluster:
+#   helm repo add falcosecurity https://falcosecurity.github.io/charts
+#   helm install falco falcosecurity/falco -n falco --create-namespace \
+#     --set falcosidekick.enabled=true    # forwards alerts to Slack/PagerDuty/etc
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: falco-webapp-custom-rules
+  namespace: falco
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+data:
+  webapp_rules.yaml: |
+    # --- Shell spawned inside a container that should NEVER need one ---
+    # None of frontend (static nginx) or backend (Node API) legitimately
+    # exec a shell during normal operation — every container in this repo
+    # also runs with readOnlyRootFilesystem: true and dropped ALL
+    # capabilities, so a shell appearing is either a debugging session
+    # (should go through an audited `kubectl exec`, which Falco can
+    # distinguish from a shell spawned by the APPLICATION PROCESS itself)
+    # or active exploitation of an RCE vulnerability.
+    - rule: Unexpected Shell In Webapp Container
+      desc: >
+        A shell was spawned inside a frontend/backend/mysql container by a
+        process OTHER than a legitimate kubectl exec session — highly
+        suspicious for these specific workloads given their normal
+        operational profile.
+      condition: >
+        spawned_process
+        and container
+        and k8s.ns.name = "webapp-prod"
+        and proc.name in (bash, sh, dash, zsh)
+        and not proc.pname in (kubectl, containerd-shim)
+      output: >
+        Unexpected shell spawned in webapp-prod
+        (pod=%k8s.pod.name container=%container.name
+        shell=%proc.name parent=%proc.pname user=%user.name
+        command=%proc.cmdline)
+      priority: CRITICAL
+      tags: [webapp-platform, shell, mitre_execution]
+
+    # --- Outbound connection to an IP not matching our known dependencies ---
+    # Backend's allowed egress is already tightly scoped at the
+    # NetworkPolicy layer (kubernetes/base/networkpolicy/allow-egress.yaml
+    # — mysql + DNS + 443 only), but NetworkPolicy operates at L3/L4 and
+    # doesn't inspect WHICH process initiated a connection. This Falco
+    # rule adds process-level attribution: WHICH binary opened the
+    # connection, useful for distinguishing "the Node app itself called
+    # out" from "some other process inside the container did," which
+    # NetworkPolicy alone cannot tell you.
+    - rule: Unexpected Outbound Connection From Backend
+      desc: Backend container's `node` process opened a connection to an unexpected port.
+      condition: >
+        outbound
+        and container
+        and k8s.ns.name = "webapp-prod"
+        and k8s.pod.label.app_kubernetes_io_name = "backend"
+        and not fd.rport in (3306, 443, 53)
+      output: >
+        Unexpected outbound connection from backend
+        (pod=%k8s.pod.name dest=%fd.rip:%fd.rport
+        process=%proc.name command=%proc.cmdline)
+      priority: WARNING
+      tags: [webapp-platform, network, mitre_exfiltration]
+
+    # --- Sensitive file read (credential harvesting pattern) ---
+    - rule: Sensitive File Read In Webapp Namespace
+      desc: A process read a sensitive host/credential file inside webapp-prod — classic post-exploitation credential harvesting.
+      condition: >
+        open_read
+        and container
+        and k8s.ns.name = "webapp-prod"
+        and fd.name in (/etc/shadow, /etc/sudoers, /root/.ssh/id_rsa)
+      output: >
+        Sensitive file read (pod=%k8s.pod.name file=%fd.name
+        process=%proc.name user=%user.name)
+      priority: CRITICAL
+      tags: [webapp-platform, filesystem, mitre_credential_access]
+
+    # --- Write to a location that should be read-only ---
+    # Every app container runs readOnlyRootFilesystem: true — this SHOULD
+    # be impossible at the kernel level already (the write syscall itself
+    # fails), so this rule is a belt-and-suspenders detector for the case
+    # where readOnlyRootFilesystem was somehow bypassed or misconfigured
+    # (e.g. someone patched it away without updating this monitoring).
+    - rule: Write Below Root In ReadOnly Webapp Container
+      desc: A write occurred outside the expected writable volumes (/tmp, /var/cache/nginx, /var/run) in a container that should have readOnlyRootFilesystem enforced.
+      condition: >
+        open_write
+        and container
+        and k8s.ns.name = "webapp-prod"
+        and not fd.name startswith /tmp
+        and not fd.name startswith /var/cache/nginx
+        and not fd.name startswith /var/run
+        and not fd.name startswith /var/lib/mysql
+        and not fd.name startswith /var/log
+      output: >
+        Unexpected write in supposedly read-only container
+        (pod=%k8s.pod.name file=%fd.name process=%proc.name)
+      priority: WARNING
+      tags: [webapp-platform, filesystem, mitre_persistence]
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Falco alerts fire constantly for the mysqld-exporter/fluent-bit
+#    sidecars' normal operation:
+#    -> Refine the `condition:` clauses to exclude specific known-good
+#       process names for those sidecars rather than disabling the rule
+#       namespace-wide — losing detection for the actual app containers to
+#       silence sidecar noise is a bad tradeoff. Falco alert fatigue from
+#       under-tuned rules is the #1 reason runtime security tooling gets
+#       ignored/disabled in practice — tune deliberately, don't mute.
+#
+# 2. No alerts ever fire, even when you deliberately `kubectl exec` a
+#    shell to test:
+#    -> `kubectl exec` legitimately spawning a shell is EXPECTED and
+#       excluded (`not proc.pname in (kubectl, containerd-shim)`) —
+#       that's the point, this rule targets shells NOT originating from an
+#       audited kubectl session. To test detection, simulate an
+#       application-triggered shell instead (e.g. exploit a deliberately
+#       vulnerable test endpoint that calls child_process.exec()).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why do you need Falco (runtime detection) if Kyverno/Gatekeeper
+#    (admission control) and NetworkPolicy already lock things down so
+#    tightly?
+# A: Admission control and NetworkPolicy are PREVENTIVE — they stop
+#    obviously-bad configurations from ever being deployed, and restrict
+#    what network paths exist. Neither can see or stop behavior that
+#    happens WITHIN an already-admitted, network-compliant container at
+#    runtime — e.g. a legitimate npm dependency with a supply-chain
+#    backdoor that gets pulled in during `npm ci`, running perfectly
+#    inside an otherwise-compliant pod. Falco is the detective control
+#    that catches "this specific process is doing something no legitimate
+#    version of this application would ever do," which by definition
+#    can't be expressed as a static admission-time rule.
+#
+# Q: Why tag rules with MITRE ATT&CK technique names?
+# A: Standardizes alert triage and reporting against an industry-common
+#    framework — an incident responder (or a SIEM correlating Falco
+#    output with other tools) can immediately map "mitre_credential_access"
+#    to a known attacker TTP category rather than parsing a bespoke rule
+#    description, and it supports building coverage matrices ("which
+#    ATT&CK techniques do our current Falco rules actually detect")
+#    instead of ad hoc rule sprawl.
+# =============================================================================

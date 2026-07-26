@@ -1,0 +1,69 @@
+# =============================================================================
+# FILE: Namespace/namespace.yaml
+# PURPOSE: Defines the isolation boundary for this application. Every other
+#          resource in this repo lives inside this namespace.
+#
+# WHY IT MATTERS:
+#   Namespaces are the unit of: RBAC scope, ResourceQuota/LimitRange scope,
+#   NetworkPolicy default-deny scope, and Pod Security Standard enforcement.
+#   Without one, everything lands in `default`, which cannot be safely
+#   quota'd, isolated, or torn down independently — a classic "why is
+#   staging affecting prod" root cause in real incidents.
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: webapp-prod          # overridden per-overlay via Kustomize nameSuffix/prefix
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+    environment: prod
+
+    # --- Pod Security Standards (replaces deprecated PodSecurityPolicy) ---
+    # "restricted" is the strictest built-in profile: enforces non-root,
+    # no privilege escalation, dropped capabilities, seccomp RuntimeDefault.
+    # This is a CLUSTER-LEVEL admission control gate — even a perfectly
+    # written Deployment YAML will be REJECTED at `kubectl apply` if its
+    # securityContext doesn't satisfy "restricted".
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+
+    # audit/warn are set one level looser during migration so you get
+    # visibility into what WOULD be blocked under an even stricter profile
+    # before you flip enforce to it.
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    platform.company.io/owner: "platform-engineering-team"
+    platform.company.io/cost-center: "CC-1234"
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl apply -f deployment.yaml` rejected with
+#    "violates PodSecurity restricted": read the message — it names the
+#    exact field (e.g. "allowPrivilegeEscalation != false"). Fix the
+#    Pod/Container securityContext, don't loosen the namespace label.
+#
+# 2. Namespace stuck in "Terminating" forever:
+#    -> Usually a finalizer on a resource inside it can't complete (e.g. a
+#       Service of type LoadBalancer whose cloud LB failed to delete).
+#       `kubectl get all,pvc,ingress -n <ns>` to find the stuck resource,
+#       then `kubectl patch <resource> -p '{"metadata":{"finalizers":[]}}'
+#       --type=merge` ONLY as a last resort (it can leak cloud resources).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: PodSecurityPolicy vs Pod Security Standards — what changed?
+# A: PSP was a cluster-scoped admission object, complex to author and bind
+#    via RBAC, and was removed in Kubernetes 1.25. Pod Security Standards
+#    (Admission) is a built-in admission controller configured per-namespace
+#    via labels, with three predefined profiles (privileged/baseline/
+#    restricted) — far simpler operationally, at the cost of less
+#    fine-grained customization (use OPA Gatekeeper/Kyverno for that).
+#
+# Q: Why label enforce/audit/warn differently during a migration?
+# A: `enforce` blocks non-compliant pods immediately. Setting `audit`/`warn`
+#    to a stricter profile than `enforce` surfaces violations in audit logs
+#    and kubectl warnings without breaking existing workloads — a safe
+#    rollout pattern before tightening `enforce`.
+# =============================================================================

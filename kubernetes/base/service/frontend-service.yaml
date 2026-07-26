@@ -1,0 +1,43 @@
+# =============================================================================
+# FILE: kubernetes/base/service/frontend-service.yaml
+# PURPOSE: Stable virtual IP + DNS name load-balancing traffic across all
+#          Ready frontend pods. ClusterIP (not LoadBalancer/NodePort) —
+#          external access is handled entirely by the Ingress, which is the
+#          single, TLS-terminating entry point (see kubernetes/base/ingress/).
+#          Exposing this directly as a LoadBalancer too would create a
+#          second, un-audited, non-TLS entry point into the cluster.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http    # matches the named containerPort in frontend-deployment.yaml, not a hardcoded number — survives a container port renumbering without editing this file
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl get endpoints frontend` shows <none>:
+#    -> The Service selector doesn't match any Pod's labels, OR every
+#       matching pod is failing its readinessProbe (only Ready pods appear
+#       as endpoints — this is by design, not a bug).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why reference the target port by NAME (http) instead of number (8080)?
+# A: If the container's port ever changes, you only edit it in ONE place
+#    (the Deployment's containerPort/name) instead of hunting down every
+#    Service that hardcodes the numeric port — named ports are a
+#    refactoring safety net, and self-documenting in `kubectl get svc -o
+#    yaml` output.
+# =============================================================================

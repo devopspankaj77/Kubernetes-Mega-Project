@@ -1,0 +1,128 @@
+# =============================================================================
+# FILE: kubernetes/overlays/stage/kustomization.yaml
+# PURPOSE: Final pre-production validation — capacity/soak testing,
+#          last-mile smoke tests, and (if your org does it) canary/blue-
+#          green rehearsal. Deliberately configured to match PRODUCTION
+#          scale and topology as closely as reasonably affordable, unlike
+#          dev/qa/uat's progressively-scaled-down footprints — the entire
+#          point of stage is that "if it works here, it'll work in prod"
+#          is actually a trustworthy statement.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: webapp-stage
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+labels:
+  - pairs:
+      environment: stage
+    includeSelectors: false
+
+# Same pinned RC that passed QA and UAT — stage validates the IDENTICAL
+# artifact that will be promoted to prod, never a rebuild.
+images:
+  - name: your-registry.example.com/frontend
+    newTag: 1.4.2-rc.3
+  - name: your-registry.example.com/backend
+    newTag: 1.4.2-rc.3
+  - name: your-registry.example.com/mysql-app
+    newTag: 1.4.2-rc.3
+
+# Matches base's own replica counts closely (base already IS
+# production-shaped) — only a small trim to control cost, not a
+# structural scale-down like dev/qa/uat.
+replicas:
+  - name: frontend
+    count: 3
+  - name: backend
+    count: 3
+
+patches:
+  # Resources intentionally UNCHANGED from base here — stage should surface
+  # a resource-limit-related bug (OOMKill, CPU throttling under real load)
+  # BEFORE prod does, which a scaled-down resource patch would mask.
+
+  - target:
+      kind: StatefulSet
+      name: mysql
+    patch: |
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 30Gi
+
+  # HPA ceiling intentionally lower than prod's 15 (cost control) but the
+  # FLOOR matches prod's 3 — stage should never run fewer replicas than
+  # prod would under equivalent baseline load, only cap how high it can
+  # burst during a load test.
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: backend-hpa
+    patch: |
+      - op: replace
+        path: /spec/maxReplicas
+        value: 8
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: frontend-hpa
+    patch: |
+      - op: replace
+        path: /spec/maxReplicas
+        value: 6
+
+  # PDB stays at base's minAvailable: 2 unchanged — deliberately NOT
+  # patched, since stage's replica count (3) matches base exactly and the
+  # whole point is exercising prod-identical disruption-budget behavior
+  # during rehearsed node drains/maintenance windows.
+
+  - target:
+      kind: Ingress
+      name: webapp-ingress
+    patch: |
+      - op: replace
+        path: /metadata/annotations/cert-manager.io~1cluster-issuer
+        value: letsencrypt-prod
+      - op: replace
+        path: /spec/rules/0/host
+        value: stage.webapp.example.com
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: stage.webapp.example.com
+
+  - target:
+      kind: ConfigMap
+      name: frontend-config
+    patch: |
+      - op: add
+        path: /data/environment
+        value: stage
+
+# =============================================================================
+# APPLY: kubectl apply -k kubernetes/overlays/stage
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Stage passes but prod still has a capacity incident:
+#    -> Check REAL traffic volume/pattern differences, not just resource
+#       sizing — stage's HPA maxReplicas ceiling (8) is intentionally
+#       LOWER than prod's (15). A load test that only reaches stage's
+#       ceiling doesn't prove prod's higher ceiling behaves the same way;
+#       run load tests against stage calibrated to prod's EXPECTED peak,
+#       not stage's own cap.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: What's the actual difference in PURPOSE between UAT and Stage — don't
+#    they overlap?
+# A: UAT validates FUNCTIONAL correctness from a business/stakeholder
+#    perspective — "does this build do what we asked for." Stage validates
+#    OPERATIONAL readiness — "will this build behave correctly at
+#    prod-like scale, under prod-like resource pressure, through a
+#    prod-like deploy/rollback procedure." A build can pass UAT easily
+#    (it's functionally correct) yet fail stage (it OOMs under real
+#    concurrent load) — different failure classes, which is why both
+#    stages exist rather than merging them into one.
+# =============================================================================

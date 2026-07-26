@@ -1,0 +1,48 @@
+# =============================================================================
+# FILE: Namespace/priorityclass.yaml
+# PURPOSE: PriorityClasses are CLUSTER-SCOPED (not namespaced) objects that
+#          tell the scheduler which pods to preempt (evict) first under
+#          node pressure, and which to schedule first when the queue is
+#          backed up. Referenced from Deployment.spec.template.spec.
+#          priorityClassName.
+# =============================================================================
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: webapp-critical
+value: 100000          # higher number = higher priority = evicted last
+globalDefault: false    # never make a custom class the cluster default
+description: >
+  Business-critical, customer-facing workloads (frontend, backend API).
+  Preempts lower-priority pods under node resource pressure before these
+  are evicted.
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: webapp-standard
+value: 10000
+globalDefault: false
+description: >
+  Standard internal workloads (batch jobs, cron jobs, one-off migrations).
+  Lower priority than webapp-critical; preempted first under pressure.
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. A high-priority pod is scheduled but a random unrelated pod on another
+#    team's namespace gets suddenly evicted:
+#    -> That's preemption working as designed if that pod had a lower (or
+#       no) PriorityClass. This is why numeric values should be
+#       cluster-wide coordinated (a shared platform-wide numbering
+#       convention), not invented per-team.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why never set globalDefault: true on an app-specific PriorityClass?
+# A: globalDefault applies to EVERY pod in the cluster that doesn't specify
+#    a priorityClassName, including system/kube-system pods and other
+#    teams' workloads you don't control — silently changing their
+#    preemption behavior. Only a platform-wide, deliberately reviewed
+#    PriorityClass should ever set it.
+# =============================================================================

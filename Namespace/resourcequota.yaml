@@ -1,0 +1,66 @@
+# =============================================================================
+# FILE: Namespace/resourcequota.yaml
+# PURPOSE: Hard ceiling on TOTAL resource consumption within the namespace.
+#          LimitRange (next file) governs PER-POD/CONTAINER defaults and
+#          bounds; ResourceQuota governs the NAMESPACE-WIDE aggregate. You
+#          need both — LimitRange alone can't stop 1000 small pods from
+#          starving the node pool.
+# =============================================================================
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: webapp-quota
+  namespace: webapp-prod
+spec:
+  hard:
+    # Compute — sum across every pod in the namespace.
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.cpu: "16"
+    limits.memory: 32Gi
+
+    # Object count caps — prevents runaway CI/CD or a bad HPA config from
+    # creating unbounded objects and overwhelming the API server / etcd.
+    pods: "50"
+    services: "20"
+    services.loadbalancers: "2"   # cloud LBs cost money — cap them explicitly
+    persistentvolumeclaims: "10"
+    requests.storage: 200Gi
+    count/deployments.apps: "20"
+    count/jobs.batch: "20"
+    count/secrets: "30"
+    count/configmaps: "30"
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Pod stuck in "Pending" with event "exceeded quota":
+#    -> `kubectl describe resourcequota webapp-quota -n webapp-prod` to see
+#       used vs. hard for every dimension, then find which one is exhausted.
+#
+# 2. Every new Pod in the namespace is REJECTED at creation (not just
+#    Pending) with "must specify limits/requests":
+#    -> Once ANY ResourceQuota exists for cpu/memory in a namespace,
+#       Kubernetes requires EVERY pod in it to explicitly set requests AND
+#       limits for that resource (no more implicit "unbounded" pods). This
+#       is why LimitRange (defaults) is applied alongside ResourceQuota —
+#       without it, quota alone would break pods that don't declare
+#       requests/limits explicitly.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: ResourceQuota vs LimitRange — when do you need both?
+# A: ResourceQuota caps namespace-wide totals (e.g. "no more than 16 CPU
+#    cores requested across all pods"). LimitRange sets defaults and
+#    per-object min/max (e.g. "every container gets 250m CPU by default,
+#    and no single container may request more than 2 CPU"). ResourceQuota
+#    without LimitRange forces every manifest to hand-specify
+#    requests/limits or be rejected outright.
+#
+# Q: Why cap `services.loadbalancers` specifically?
+# A: Each LoadBalancer Service provisions a real cloud load balancer
+#    (ELB/ALB/Azure LB/GCP LB) which is billed hourly. An uncapped quota
+#    here means a typo'd Deployment (replicas: 100 each with its own LB
+#    service, or a bad Helm loop) becomes a real money incident, not just a
+#    Kubernetes object sprawl incident.
+# =============================================================================

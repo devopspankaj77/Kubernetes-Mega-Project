@@ -1,0 +1,17 @@
+{{- if .Values.backend.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- include "webapp-platform.labels" . | nindent 4 }}
+data:
+  DB_HOST: "mysql.{{ .Values.global.namespace }}.svc.cluster.local"
+  DB_PORT: "3306"
+  DB_NAME: {{ .Values.mysql.database.name | quote }}
+  PORT: {{ .Values.backend.service.port | quote }}
+  {{- range $k, $v := .Values.backend.env }}
+  {{ $k }}: {{ $v | quote }}
+  {{- end }}
+{{- end }}

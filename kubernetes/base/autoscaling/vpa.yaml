@@ -1,0 +1,128 @@
+# =============================================================================
+# FILE: kubernetes/base/autoscaling/vpa.yaml
+# PURPOSE: VPA recommends/adjusts CONTAINER resource requests (right-sizing
+#          CPU/memory), as opposed to HPA which adjusts REPLICA COUNT. They
+#          answer different questions: HPA = "how many pods", VPA = "how
+#          big should each pod be."
+#
+# PREREQUISITE: VPA installed in-cluster (not built into Kubernetes core):
+#   git clone https://github.com/kubernetes/autoscaler
+#   ./hack/vpa-up.sh   (from autoscaler/vertical-pod-autoscaler/)
+# =============================================================================
+
+# --- Backend & frontend: "Off" mode = recommendations only ------------------
+# CRITICAL: VPA in "Auto" mode EVICTS AND RECREATES pods to apply new
+# resource requests. Running VPA in Auto mode on the SAME resource metric
+# (CPU) that an HPA is also scaling on the SAME Deployment creates a
+# feedback loop — VPA resizes pods changing their utilization %, which
+# retriggers HPA's replica math, which changes per-pod load, which
+# retriggers VPA again. Official Kubernetes guidance is: never run HPA and
+# VPA on the same metric for the same workload in Auto mode. Since our HPA
+# already scales backend/frontend on CPU, VPA here runs in "Off" mode —
+# it computes and exposes recommendations via `kubectl describe vpa`
+# for a human to review and manually tune resources.requests/limits in the
+# Deployment manifests, without ever auto-applying them.
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: backend-vpa
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backend
+  updatePolicy:
+    updateMode: "Off"
+---
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: frontend-vpa
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: frontend
+  updatePolicy:
+    updateMode: "Off"
+---
+# --- MySQL: "Auto" mode is appropriate here -----------------------------
+# MySQL is NOT horizontally scaled (it's a single-instance StatefulSet, no
+# HPA targets it), so there's no HPA/VPA conflict. Auto mode here lets VPA
+# actually adjust the StatefulSet pod's resource requests over time as the
+# real working-set size becomes clear, evicting/recreating mysql-0
+# (briefly interrupting the database — schedule this carefully, or use
+# "Initial" mode instead if any downtime is unacceptable).
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: mysql-vpa
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: mysql
+  updatePolicy:
+    updateMode: "Auto"
+  resourcePolicy:
+    containerPolicies:
+      - containerName: mysql
+        minAllowed:
+          cpu: 250m
+          memory: 512Mi
+        maxAllowed:
+          cpu: "4"
+          memory: 4Gi
+        controlledResources: ["cpu", "memory"]
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl get vpa` shows no recommendations after installation:
+#    -> VPA needs several minutes to hours of real traffic/metrics history
+#       before it produces meaningful recommendations. `kubectl describe
+#       vpa backend-vpa` shows "no recommendation" until it has enough data.
+#
+# 2. mysql-0 restarts unexpectedly with no obvious cause:
+#    -> Check `kubectl get events -n webapp-prod` for VPA-triggered
+#       eviction — this is expected behavior in "Auto" mode when VPA
+#       decides a resize is needed; it is NOT a crash. If this
+#       interruption is unacceptable for your MySQL SLA, switch to
+#       "Initial" mode (applies VPA's recommendation only at pod creation,
+#       never evicts a running pod).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Can you run HPA and VPA together on the same workload?
+# A: Only safely if they target DIFFERENT metrics/resources, or if VPA is
+#    in "Off"/recommendation-only mode. Running both in "Auto" mode on the
+#    same resource (e.g. both reacting to CPU) creates a feedback loop:
+#    VPA changes the per-pod resource request, which changes the
+#    utilization percentage HPA reads, which changes HPA's replica
+#    decision, which changes per-pod load, which changes VPA's next
+#    recommendation. The safe pattern (used here) is VPA in "Off" mode for
+#    anything already HPA-managed, providing human-reviewed sizing
+#    guidance instead of live auto-application.
+#
+# Q: HPA vs VPA — how do you decide which a workload needs?
+# A: HPA answers "do I need more copies of this pod to handle more
+#    concurrent load" — right for stateless, horizontally-scalable
+#    services like the frontend/backend. VPA answers "is each individual
+#    pod correctly sized" — right for workloads that can't horizontally
+#    scale (like a single-instance database) or as a periodic sizing
+#    sanity-check (Off mode) for workloads that DO scale horizontally, to
+#    catch over/under-provisioned resource requests a human set by guess
+#    months ago.
+# =============================================================================

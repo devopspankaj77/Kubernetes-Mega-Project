@@ -1,0 +1,122 @@
+# =============================================================================
+# FILE: security/kyverno/require-trusted-registry.yaml
+# PURPOSE: Blocks any pod whose image doesn't come from our trusted
+#          registry, and separately blocks `:latest` (or any missing tag,
+#          which defaults to `:latest`) — supply-chain controls that Pod
+#          Security Standards (Namespace/namespace.yaml's `restricted`
+#          profile) DO NOT cover at all; PSS governs security CONTEXT
+#          fields (root, capabilities, etc.), not WHERE an image comes
+#          from or how it's tagged. This is exactly the gap Kyverno/OPA
+#          Gatekeeper exist to fill beyond built-in PSS.
+#
+# PREREQUISITE: Kyverno installed in-cluster:
+#   helm repo add kyverno https://kyverno.github.io/kyverno/
+#   helm install kyverno kyverno/kyverno -n kyverno --create-namespace
+# =============================================================================
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-trusted-registry
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  validationFailureAction: Enforce   # Enforce = block at admission; use "Audit" first to see what WOULD be blocked without breaking anything
+  background: true                   # also continuously scan already-running resources, not just new admissions
+  rules:
+    - name: only-allow-trusted-registry
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["webapp-prod"]
+      validate:
+        message: >-
+          Images must come from your-registry.example.com. Public/unscanned
+          registries (docker.io, ghcr.io, etc. used directly) are not
+          permitted for application workloads — every image here must go
+          through the CI pipeline's scan/sign/push flow (see cicd/).
+        foreach:
+          - list: "request.object.spec.containers"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.image }}"
+                    operator: NotEquals
+                    value: "your-registry.example.com/*"
+    - name: disallow-latest-tag
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["webapp-prod"]
+      validate:
+        message: >-
+          Images must be pinned to an explicit, immutable tag or digest —
+          never `:latest` (and never an omitted tag, which implicitly
+          means `:latest`). `:latest` makes rollbacks non-deterministic:
+          `kubectl rollout undo` re-pulls whatever `:latest` currently
+          points to, which may not be what was actually running before.
+        foreach:
+          - list: "request.object.spec.containers"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ contains(element.image, ':') }}"
+                    operator: Equals
+                    value: false
+                  - key: "{{ element.image }}"
+                    operator: AnyIn
+                    value: ["*:latest"]
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. A legitimate init container (e.g. busybox:1.36.1 used throughout this
+#    repo's init containers) gets blocked:
+#    -> This policy as written applies to ALL containers including
+#       initContainers via `request.object.spec.containers` — busybox is
+#       NOT from your-registry.example.com and WOULD be blocked by a
+#       naive version of this policy. Production version should either
+#       scope validation separately for `spec.initContainers` with a
+#       broader allow-list (utility images like busybox/curl are commonly
+#       exempted, still requiring an explicit tag), or mirror busybox into
+#       your own registry too, which is the stricter, more defensible
+#       supply-chain posture. This file intentionally shows the simpler
+#       app-container-only version to keep the example readable — real
+#       rollout needs the initContainers case handled explicitly, called
+#       out here rather than silently glossed over.
+#
+# 2. Policy blocks everything including resources that were already
+#    running fine before Kyverno was installed:
+#    -> Expected with `background: true` — it audits/enforces against
+#       EXISTING resources too, not just new admissions. Always deploy new
+#       policies with `validationFailureAction: Audit` first, review
+#       `kubectl get policyreport -A`, THEN switch to `Enforce` once you've
+#       confirmed nothing legitimate gets caught.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Pod Security Standards vs. Kyverno/OPA Gatekeeper — why do you need
+#    both?
+# A: Pod Security Standards (the `restricted` label on Namespace/
+#    namespace.yaml) is a small set of BUILT-IN, fixed profiles covering
+#    only pod/container securityContext fields (root, privilege
+#    escalation, capabilities, seccomp, volume types) — it cannot express
+#    ANY custom business rule (image registry allow-lists, required
+#    labels, resource limit requirements, naming conventions). Kyverno/OPA
+#    Gatekeeper are general-purpose policy engines that validate, mutate,
+#    or generate resources against ARBITRARY rules you author yourself —
+#    the two are complementary layers, not alternatives: PSS as a
+#    zero-config baseline, Kyverno/Gatekeeper for everything organization-
+#    specific on top.
+#
+# Q: Why "Audit" before "Enforce" when rolling out a new policy?
+# A: Enforce mode blocks admission immediately — if the policy has an
+#    unforeseen edge case (as the initContainers gap above demonstrates),
+#    it can block legitimate deploys or even prevent your OWN
+#    troubleshooting pods from being created, cluster-wide, the moment
+#    it's applied. Audit mode records violations (visible via
+#    PolicyReport objects) without blocking anything, letting you validate
+#    the policy's real-world blast radius against actual cluster state
+#    before it can break something in production.
+# =============================================================================

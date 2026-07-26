@@ -1,0 +1,166 @@
+# =============================================================================
+# FILE: kubernetes/overlays/prod/kustomization.yaml
+# PURPOSE: Production. Base (kubernetes/base/) was deliberately already
+#          written AT production shape/security posture throughout this
+#          whole repo — so this overlay's job is narrower than the others:
+#          pin the exact released version, swap the plain Secret template
+#          for the real External Secrets Operator pattern, and wire in the
+#          observability CRDs that require the monitoring stack to already
+#          exist. It does NOT relax or re-harden anything security-wise —
+#          there's nothing left to harden that dev/qa/uat/stage don't
+#          already share.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: webapp-prod
+
+resources:
+  - namespace.yaml
+  - ../../base
+  # External Secrets replaces the plain mysql-secret.yaml template (removed
+  # below via the $patch: delete strategic-merge patch) — see
+  # kubernetes/base/secret/README.md's decision guide. This is the ONLY
+  # overlay that makes this swap; dev/qa/uat/stage keep the plain template
+  # since they don't warrant a full ESO+AWS Secrets Manager dependency for
+  # throwaway/lower-stakes environments. Referenced as a DIRECTORY (not
+  # the bare .yaml file) because Kustomize's security sandboxing rejects
+  # reaching into a sibling directory for a raw file — see
+  # kubernetes/base/secret/external-secrets/kustomization.yaml's header
+  # for why this one-file-wrapper subdirectory exists.
+  - ../../base/secret/external-secrets
+  # ServiceMonitors require the Prometheus Operator CRDs to already exist
+  # in-cluster (see monitoring/README.md's install order — step 1 before
+  # this) — only wired into prod, since that's the one environment this
+  # repo assumes ships with the full observability stack turned on. Wire
+  # the same resources into dev/qa/uat/stage's overlays too once THEIR
+  # clusters also run kube-prometheus-stack.
+  - ../../base/servicemonitor
+
+labels:
+  - pairs:
+      environment: prod
+    includeSelectors: false
+
+# Exact, immutable, already-validated-through-stage release. Never a
+# branch name, never `:latest`, never re-typed independently of what
+# stage.yaml just validated — see cicd/README.md for how the promotion
+# job propagates this value automatically.
+images:
+  - name: your-registry.example.com/frontend
+    newTag: "1.4.2"
+  - name: your-registry.example.com/backend
+    newTag: "1.4.2"
+  - name: your-registry.example.com/mysql-app
+    newTag: "1.4.2"
+
+# Base's replica counts (3/3) ARE prod's replica counts — no override
+# needed, HPA takes over scaling from this floor.
+
+patches:
+  # Remove the plain Secret template — ExternalSecret (added via
+  # resources above) owns the `mysql-secret` object name in this
+  # namespace instead. Applying both simultaneously would fight over
+  # ownership of the same Secret name; this $patch: delete is what
+  # prevents that collision.
+  - target:
+      kind: Secret
+      name: mysql-secret
+    patch: |
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: mysql-secret
+        namespace: webapp-prod
+      $patch: delete
+
+  # Switch Kyverno's require-trusted-registry / require-resources-and-
+  # probes from Audit to Enforce ONLY in prod, once dev/qa/uat/stage have
+  # collectively proven the policies don't false-positive on legitimate
+  # manifests (see security/README.md's rollout guidance). Applied as a
+  # patch here rather than editing security/kyverno/*.yaml directly, so
+  # the "audit everywhere except prod, enforce in prod" posture is visible
+  # in ONE place (this overlay) instead of scattered per-file conditionals.
+  #
+  # NOTE: this patch only takes effect if
+  # security/kyverno/require-resources-and-probes.yaml is also added to
+  # this overlay's `resources:` — Kyverno ClusterPolicies are cluster-
+  # scoped and deliberately applied as their own step (see
+  # security/README.md), not bundled into a namespaced Kustomize build.
+  # Shown here as the PATTERN for how you'd override a resource that DOES
+  # live in this build if you choose to bring cluster-scoped policy
+  # management into the same Kustomize graph.
+
+  - target:
+      kind: Ingress
+      name: webapp-ingress
+    patch: |
+      - op: replace
+        path: /metadata/annotations/cert-manager.io~1cluster-issuer
+        value: letsencrypt-prod
+      - op: replace
+        path: /spec/rules/0/host
+        value: webapp.example.com
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: webapp.example.com
+
+  - target:
+      kind: ConfigMap
+      name: frontend-config
+    patch: |
+      - op: add
+        path: /data/environment
+        value: prod
+
+  # PriorityClass wiring: base's Deployments/StatefulSet already reference
+  # priorityClassName: webapp-critical (defined in
+  # Namespace/priorityclass.yaml, a cluster-scoped object applied
+  # separately) — confirm it exists BEFORE applying this overlay,
+  # or pods will be admitted but the priorityClassName reference simply
+  # won't resolve to a real priority value (defaults to 0), silently
+  # losing the preemption behavior rather than failing loudly. No patch
+  # needed here; called out as a pre-flight check instead
+  # (see scripts/verify.sh).
+
+# =============================================================================
+# APPLY
+# -----------------------------------------------------------------------------
+#   # Pre-flight (once per cluster, not per deploy):
+#   kubectl apply -f Namespace/priorityclass.yaml
+#   kubectl apply -f Namespace/limitrange.yaml            # overlay's own ResourceQuota above; LimitRange still comes from Namespace/
+#   kubectl apply -f kubernetes/base/rbac/clusterrole-clusterrolebinding.yaml
+#   helm install kube-prometheus-stack ...                # see monitoring/README.md — REQUIRED before this overlay, since it includes ServiceMonitors
+#   helm install cert-manager ... && kubectl apply -f security/cert-manager-clusterissuer.yaml
+#   helm install external-secrets ...                     # see kubernetes/base/secret/external-secrets.yaml prerequisite
+#
+#   # The actual deploy:
+#   kubectl apply -k kubernetes/overlays/prod
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kustomize build` fails with "no matches for kind ServiceMonitor":
+#    -> Prometheus Operator CRDs aren't installed yet — this overlay
+#       ASSUMES the monitoring stack pre-flight step above already ran.
+#       This is a deliberate hard dependency, not a bug.
+#
+# 2. Backend pods CrashLoop with "Access denied for user" right after
+#    switching from the plain Secret to ExternalSecret:
+#    -> `kubectl get externalsecret mysql-secret-sync -n webapp-prod -o
+#       yaml` — check `.status` for a SecretSyncError; almost always an
+#       IAM/IRSA permission gap on first cutover (see
+#       kubernetes/base/secret/external-secrets.yaml's troubleshooting).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why is this overlay SHORTER/simpler than dev's, when prod is supposed
+#    to be the "most important" environment?
+# A: Because base was written to production standard from the start —
+#    every earlier phase of this repo (probes, security contexts, PDBs,
+#    NetworkPolicy, resource sizing) targeted prod-shape by default. The
+#    LOWER environments are what needed the heavy patching (shrinking
+#    resources, relaxing topology constraints, using mutable tags) to
+#    deviate DOWN from that baseline. Prod needing only a version pin and
+#    a Secret-management swap is a signal the base was designed correctly,
+#    not that prod was neglected.
+# =============================================================================

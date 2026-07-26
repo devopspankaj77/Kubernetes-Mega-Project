@@ -1,0 +1,249 @@
+# =============================================================================
+# FILE: kubernetes/base/deployment/backend-deployment.yaml
+# PURPOSE: Deploys the Node/Express REST API. Stateless — scales
+#          horizontally behind the "backend" ClusterIP Service, which
+#          fronts requests forwarded by the Ingress at /api.
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: webapp-platform
+    app.kubernetes.io/component: api
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backend
+        app.kubernetes.io/part-of: webapp-platform
+      annotations:
+        checksum/config: "REPLACED_BY_KUSTOMIZE_CONFIGMAPGENERATOR_HASH"
+    spec:
+      priorityClassName: webapp-critical
+      # Generous grace period: Express's server.close() in src/server.js
+      # drains in-flight requests before exiting; give it real headroom
+      # rather than the 30s default racing a slow client request.
+      terminationGracePeriodSeconds: 45
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000          # matches the official node image's `node` user
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: backend
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: backend
+
+      nodeSelector:
+        workload-type: general
+
+      tolerations:
+        - key: "node-lifecycle"
+          operator: "Equal"
+          value: "spot"
+          effect: "NoSchedule"
+
+      # Init container: blocks the main container from starting until
+      # MySQL is actually accepting connections — prevents the classic
+      # "backend pod CrashLoopBackOffs 6 times before the DB is ready"
+      # noisy startup on a fresh cluster bring-up.
+      initContainers:
+        - name: wait-for-mysql
+          image: busybox:1.36.1
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z -w2 mysql.webapp-prod.svc.cluster.local 3306; do
+                echo "waiting for mysql..."
+                sleep 2
+              done
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+      containers:
+        - name: backend
+          image: your-registry.example.com/backend:1.4.2
+          imagePullPolicy: IfNotPresent
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+          ports:
+            - name: http
+              containerPort: 3000
+
+          envFrom:
+            - configMapRef:
+                name: backend-config
+            - secretRef:
+                name: mysql-secret
+
+          volumeMounts:
+            # readOnlyRootFilesystem: true — Node/npm may want to write
+            # temp files (e.g. some libraries touch os.tmpdir()); provide
+            # a writable emptyDir rather than loosening the root filesystem.
+            - name: tmp
+              mountPath: /tmp
+
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 15
+            periodSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /readyz          # checks real DB connectivity — see src/server.js
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz         # process-alive only — NEVER depends on the DB
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+
+          lifecycle:
+            preStop:
+              exec:
+                # Same rationale as the frontend: buy time for Service
+                # endpoint removal to propagate before SIGTERM reaches the
+                # Node process and server.close() begins draining.
+                command: ["sh", "-c", "sleep 5"]
+
+        # --- SIDECAR EXAMPLE ---
+        # A log-shipping sidecar that tails the app's stdout log file (if
+        # you write structured logs to a shared volume instead of relying
+        # solely on container stdout capture) and forwards to a
+        # centralized store. Included here as the canonical "sidecar
+        # pattern" reference — enable/replace with your actual log
+        # pipeline (Fluent Bit shown, matches monitoring/loki setup).
+        - name: log-shipper
+          image: fluent/fluent-bit:3.1.9
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: app-logs
+              mountPath: /var/log/app
+              readOnly: true
+            - name: fluentbit-config
+              mountPath: /fluent-bit/etc
+              readOnly: true
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: app-logs
+          emptyDir: {}
+        - name: fluentbit-config
+          configMap:
+            name: fluentbit-sidecar-config   # defined in monitoring/, wired in Phase 6
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Pod Running but 0/2 containers ready:
+#    -> With a sidecar, BOTH containers must pass their readiness checks
+#       (fluent-bit has no readinessProbe defined above — by default a
+#       container with no probe is considered ready as soon as it starts,
+#       so this specific case is fine, but if you add one, remember the
+#       Pod isn't "Ready" until ALL containers are).
+#
+# 2. wait-for-mysql init container loops forever on first cluster bring-up:
+#    -> Apply order matters: kubernetes/base/storage/ (MySQL StatefulSet)
+#       must be applied before kubernetes/base/deployment/ (backend), or
+#       DNS for mysql.webapp-prod.svc.cluster.local won't resolve yet even
+#       though it'll eventually succeed once the Service+StatefulSet exist.
+#
+# 3. `/readyz` flaps true/false under normal load (pod repeatedly removed/
+#    re-added to Service endpoints):
+#    -> Usually MySQL connection pool exhaustion (see server.js
+#       connectionLimit: 10) — either raise the pool size, add PgBouncer/
+#       ProxySQL in front of MySQL, or investigate slow queries holding
+#       connections open (check mysql-config's slow_query_log).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does readinessProbe check /readyz (DB-dependent) but livenessProbe
+#    checks /healthz (DB-independent)?
+# A: If liveness depended on DB connectivity, a transient DB blip would
+#    cause the kubelet to RESTART every backend pod simultaneously — the
+#    exact opposite of what you want during a database hiccup. Readiness
+#    failing on the same blip just pulls pods out of load-balancing
+#    (Service stops sending them traffic) without killing them, so they
+#    recover instantly and rejoin once /readyz passes again, with zero
+#    process restarts.
+#
+# Q: What's the sidecar pattern and why put a log shipper in the same Pod
+#    instead of as a separate Deployment?
+# A: Sidecars share the Pod's network namespace and (via emptyDir) its
+#    filesystem, letting a helper container process/forward data produced
+#    by the main container without a network hop. It also ties the
+#    sidecar's lifecycle to the main container's Pod — scaled up/down
+#    together automatically, which is the point for something like
+#    per-pod log shipping (vs. a cluster-wide DaemonSet log collector,
+#    which is the alternative pattern for node-level log collection).
+# =============================================================================

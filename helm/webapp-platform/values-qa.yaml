@@ -1,0 +1,51 @@
+# =============================================================================
+# FILE: helm/webapp-platform/values-qa.yaml
+# PURPOSE: QA overrides — mirrors kubernetes/overlays/qa/kustomization.yaml.
+# USAGE: helm install webapp-qa . -f values.yaml -f values-qa.yaml -n webapp-qa --create-namespace
+# =============================================================================
+global:
+  namespace: webapp-qa
+
+frontend:
+  replicaCount: 2
+  image:
+    tag: "1.4.2-rc.3"
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 200m, memory: 128Mi }
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 4
+  podDisruptionBudget:
+    minAvailable: 1
+  runtimeConfig:
+    environment: qa
+
+backend:
+  replicaCount: 2
+  image:
+    tag: "1.4.2-rc.3"
+  resources:
+    requests: { cpu: 100m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 384Mi }
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 5
+  podDisruptionBudget:
+    minAvailable: 1
+
+mysql:
+  image:
+    tag: "1.4.2-rc.3"
+  resources:
+    requests: { cpu: 200m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }
+  persistence:
+    size: 10Gi
+
+ingress:
+  host: qa.webapp.example.com
+  clusterIssuer: letsencrypt-staging
+
+# QA uses a pinned RC tag (not mutable, unlike dev) — see
+# kubernetes/overlays/qa/README.md for why determinism matters here.

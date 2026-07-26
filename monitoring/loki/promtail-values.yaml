@@ -1,0 +1,90 @@
+# =============================================================================
+# FILE: monitoring/loki/promtail-values.yaml
+# PURPOSE: Promtail runs as a DaemonSet (one pod per node) tailing every
+#          container's stdout/stderr log files from the node's filesystem
+#          and shipping them to Loki with Kubernetes metadata attached as
+#          labels. This is the CLUSTER-WIDE log collection pattern,
+#          complementary to (not a replacement for) the per-pod Fluent Bit
+#          SIDECAR already in backend-deployment.yaml — see the note below
+#          on why this repo demonstrates both patterns deliberately.
+# =============================================================================
+config:
+  clients:
+    - url: http://loki:3100/loki/api/v1/push
+
+  snippets:
+    pipelineStages:
+      - cri: {}    # parses containerd/CRI-O's standard log line format
+      - labels:
+          # CRITICAL: only label by LOW-CARDINALITY dimensions.
+          # namespace/app name are fine (a handful of distinct values).
+          # DO NOT add `pod` as a Loki label at scale — with HPA scaling
+          # backend 3->15 replicas, `pod` churns constantly, and every
+          # distinct label VALUE creates a new Loki stream, which is the
+          # single most common cause of a Loki cluster falling over
+          # ("too many streams" / high cardinality memory blowup).
+          namespace:
+          app:
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 200m
+    memory: 256Mi
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 0        # Promtail specifically needs root to read /var/log on the HOST node (not the container) — see note below
+  readOnlyRootFilesystem: true
+
+# =============================================================================
+# WHY PROMTAIL RUNS AS ROOT WHEN EVERYTHING ELSE IN THIS REPO DOESN'T
+# -----------------------------------------------------------------------------
+# Promtail is a DaemonSet that mounts the HOST node's /var/log and
+# /var/lib/docker/containers (or containerd's equivalent) as hostPath
+# volumes to read every container's log files directly off disk — files
+# owned by root on the node. This is a genuine, unavoidable exception to
+# this repo's otherwise strict non-root policy, and exactly the kind of
+# case a security reviewer should specifically scrutinize rather than
+# rubber-stamp — mitigated by: readOnlyRootFilesystem (it can't write
+# anywhere on the node), no other capabilities added, and DaemonSets being
+# a well-understood, narrowly-scoped exception pattern (same class of
+# exception as a CNI plugin or node-exporter, which also legitimately
+# need host-level access).
+#
+# WHY THIS REPO HAS BOTH A DAEMONSET (PROMTAIL) AND A SIDECAR (FLUENT BIT)
+# -----------------------------------------------------------------------------
+# They're shown as TWO ALTERNATIVE PATTERNS, not both meant to run
+# simultaneously against the same logs in a real deployment (that would
+# double-ship every log line). Promtail/DaemonSet: simpler, one pod per
+# node regardless of workload count, sufficient when stdout/stderr
+# capture is enough. Fluent Bit sidecar: needed when an app writes
+# structured logs to a FILE (not stdout) that only a same-pod sidecar can
+# access, or when per-app log processing/enrichment differs enough to
+# justify per-workload configuration. Pick ONE pattern per real
+# deployment; this repo documents both because the spec calls for a
+# DaemonSet example AND a sidecar example.
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Loki ingestion rate spikes and Loki starts rejecting writes
+#    ("too many streams"):
+#    -> Check `snippets.pipelineStages.labels` hasn't grown to include a
+#       high-cardinality field like `pod` or `container_id` — this is by
+#       far the most common Loki outage cause in real clusters.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: DaemonSet log collector (Promtail) vs sidecar log shipper (Fluent
+#    Bit) — how do you choose?
+# A: DaemonSet: one collector per NODE, automatically covers every pod on
+#    that node with zero per-workload configuration, the default choice
+#    for "ship container stdout/stderr somewhere." Sidecar: one collector
+#    per POD, needed when the app writes logs to a file rather than
+#    stdout, or needs app-specific parsing/enrichment before shipping —
+#    at the cost of one extra container (and its own resource
+#    requests/limits) per pod, multiplied by however many replicas that
+#    workload runs, versus the DaemonSet's flat per-node cost.
+# =============================================================================

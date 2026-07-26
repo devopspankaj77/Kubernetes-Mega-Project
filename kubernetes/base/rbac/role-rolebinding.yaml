@@ -1,0 +1,159 @@
+# =============================================================================
+# FILE: kubernetes/base/rbac/role-rolebinding.yaml
+# PURPOSE: The permission set a CI/CD pipeline actually needs to deploy
+#          this app — deliberately NOT cluster-admin, NOT the built-in
+#          `edit` ClusterRole (which grants far more: secrets in ANY
+#          resource type, exec into pods, delete namespaces-adjacent
+#          objects, etc.). Least privilege, enumerated verb-by-verb.
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cicd-deployer-role
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+rules:
+  # Deploy/update workloads
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+    # Deliberately NO "delete" — a compromised or misconfigured CI job
+    # should not be able to delete a Deployment outright; removal is a
+    # deliberate, separately-reviewed action (see scripts/cleanup.sh,
+    # which requires a human to run it with its own confirmation prompt).
+
+  # Read pod status to verify rollout health; exec/logs are intentionally
+  # excluded — a deploy pipeline needs to know IF pods are healthy, not to
+  # shell into them.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+
+  # Update config as part of a deploy (e.g. Kustomize configMapGenerator
+  # output); secrets deliberately get READ-ONLY (verify a Secret a
+  # Deployment references exists) — CI should never WRITE secret values;
+  # that's External Secrets Operator/Sealed Secrets' job (see
+  # kubernetes/base/secret/), never a pipeline's `kubectl apply`.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+
+  # Rollout status/restart
+  - apiGroups: ["apps"]
+    resources: ["deployments/status", "statefulsets/status"]
+    verbs: ["get"]
+
+  # Read-only visibility into autoscaling/networking/scheduling objects a
+  # deploy might create/patch as part of `kubectl apply -k`.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cicd-deployer-binding
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+subjects:
+  - kind: ServiceAccount
+    name: cicd-deployer-sa
+    namespace: webapp-prod
+roleRef:
+  kind: Role
+  name: cicd-deployer-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# --- Read-only Role for on-call/support engineers (human users, not a
+# ServiceAccount) — bound via their OIDC/SSO group, not listed by name here
+# (subjects.kind: Group requires your cluster's OIDC integration; example
+# shown assumes an "sre-oncall" IdP group claim). ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: namespace-viewer
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+rules:
+  - apiGroups: ["", "apps", "batch", "autoscaling", "networking.k8s.io", "policy"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+  # Explicitly excludes "secrets" from the wildcard above via a SEPARATE,
+  # more specific rule below that only grants list/watch (metadata) NOT
+  # get (which would return the actual decoded values via -o yaml).
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: namespace-viewer-binding
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+subjects:
+  - kind: Group
+    name: "sre-oncall"          # maps to your OIDC provider's group claim
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: namespace-viewer
+  apiGroup: rbac.authorization.k8s.io
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. CI/CD pipeline fails with "deployments.apps is forbidden: User
+#    ... cannot delete resource":
+#    -> Expected — this Role has no delete verb by design. If a real
+#       workflow needs it (e.g. blue/green cutover deleting an old
+#       ReplicaSet), add it deliberately and narrowly, don't broaden to a
+#       built-in ClusterRole to make the error go away.
+#
+# 2. `kubectl auth can-i` says yes but the actual `kubectl apply` still
+#    fails:
+#    -> Check you're testing as the RIGHT identity:
+#       `kubectl auth can-i create deployments --as=system:serviceaccount:
+#       webapp-prod:cicd-deployer-sa -n webapp-prod` — testing as your own
+#       user (who likely has cluster-admin) always looks permissive and
+#       tells you nothing about the pipeline's actual scoped access.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why not just bind the CI/CD ServiceAccount to the built-in `edit`
+#    ClusterRole and save the effort of enumerating rules?
+# A: `edit` grants broad permissions across nearly every namespaced
+#    resource type including full secret read/write, pod exec, and
+#    deleting most objects — far more than a deploy pipeline needs. If the
+#    CI runner or its credentials are ever compromised (a classic
+#    supply-chain attack vector — a malicious dependency in a build step),
+#    the blast radius is bounded by exactly what this Role grants. Least
+#    privilege here is the difference between "attacker can modify our
+#    Deployments" and "attacker can read every Secret in the namespace and
+#    exec into any pod."
+#
+# Q: Role vs ClusterRole — when do you need the cluster-scoped version?
+# A: Role only grants permissions within ONE namespace. ClusterRole is
+#    needed for: (a) cluster-scoped resources that have no namespace at
+#    all (Nodes, PersistentVolumes, StorageClasses, Namespaces themselves),
+#    or (b) when you deliberately want the SAME permission set reusable
+#    across multiple namespaces via separate RoleBindings (or one
+#    ClusterRoleBinding for truly cluster-wide access, as used for
+#    Prometheus in servicemonitor-rbac.yaml).
+# =============================================================================

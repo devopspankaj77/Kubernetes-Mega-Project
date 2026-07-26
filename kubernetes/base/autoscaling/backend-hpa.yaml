@@ -1,0 +1,108 @@
+# =============================================================================
+# FILE: kubernetes/base/autoscaling/backend-hpa.yaml
+# PURPOSE: Scales the backend Deployment's replica count automatically based
+#          on observed load, instead of a fixed `replicas: 3` handling both
+#          3am-quiet-traffic and Black-Friday-peak identically.
+#
+# PREREQUISITE: metrics-server installed in-cluster (provides the
+# resource.metrics.k8s.io API HPA reads from). Minikube: `minikube addons
+# enable metrics-server`. EKS/AKS/GKE: usually pre-installed or one Helm
+# chart away — see docs/deployment-guide.md.
+# =============================================================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: backend-hpa
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backend
+
+  minReplicas: 3     # matches the Deployment's base replica count — HPA takes over from here
+  maxReplicas: 15
+
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65   # scale out once average CPU across pods exceeds 65% of requested (250m)
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+
+  # --- Scaling behavior: asymmetric speed on purpose ---
+  behavior:
+    scaleUp:
+      # React FAST to load spikes — a slow scale-up under real traffic
+      # growth means requests queue/timeout while waiting for capacity.
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100          # can double pod count in one step
+          periodSeconds: 60
+        - type: Pods
+          value: 4             # or add up to 4 pods at once, whichever is GREATER (see selectPolicy)
+          periodSeconds: 60
+      selectPolicy: Max
+    scaleDown:
+      # React SLOWLY to load drops — prevents "flapping" (scale down,
+      # traffic ticks back up seconds later, scale up again, repeat),
+      # which causes constant pod churn, cold-start latency spikes, and
+      # noisy rollout-adjacent alerts.
+      stabilizationWindowSeconds: 300     # require 5 minutes of sustained low load before removing capacity
+      policies:
+        - type: Percent
+          value: 25            # remove at most 25% of pods per step
+          periodSeconds: 60
+      selectPolicy: Min
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. HPA shows "unknown" for TARGETS column in `kubectl get hpa`:
+#    -> metrics-server isn't installed/reachable, or the Deployment's pods
+#       don't have `resources.requests` set (HPA utilization % is computed
+#       AGAINST requests — no requests means no denominator to compute %
+#       against). Every container in backend-deployment.yaml sets requests
+#       explicitly for exactly this reason.
+#
+# 2. HPA scales up correctly but scales down almost immediately after,
+#    repeatedly (flapping):
+#    -> Check `stabilizationWindowSeconds` under scaleDown — 300s here is
+#       deliberate. If someone lowered it to "fix slow scale-down" without
+#       understanding this, that's the regression to look for.
+#
+# 3. Pods added by HPA immediately get OOMKilled or CPU-throttled:
+#    -> The NEW pods are subject to the same `resources.limits` as every
+#       other replica (backend-deployment.yaml) — HPA solves "how many
+#       pods" not "how big is each pod." If pods are undersized, that's a
+#       VPA (Vertical Pod Autoscaler, see vpa.yaml) or manual resize
+#       problem, not an HPA problem.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does HPA need resources.requests set on the target Deployment?
+# A: HPA's "Utilization" metric type is a PERCENTAGE of the requested
+#    amount, not an absolute value — e.g. "65% CPU utilization" on a pod
+#    requesting 250m means "scale when average usage crosses ~162m." With
+#    no requests defined, there's no baseline to compute a percentage
+#    against, so the metric shows as unavailable/unknown.
+#
+# Q: Why asymmetric stabilization windows for scale-up vs scale-down?
+# A: Scale-up latency directly costs users (requests queue or fail while
+#    waiting for new capacity), so it should be fast/aggressive.
+#    Scale-down has no user-facing urgency — being slightly slow to remove
+#    capacity just costs a little extra compute spend — but scaling down
+#    too fast causes flapping (removing capacity that's needed again
+#    seconds later), which is strictly worse than a brief cost overrun.
+# =============================================================================

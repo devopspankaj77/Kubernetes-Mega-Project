@@ -1,0 +1,108 @@
+# =============================================================================
+# FILE: security/opa-gatekeeper/require-labels-constrainttemplate.yaml
+# PURPOSE: The OPA Gatekeeper equivalent of what Kyverno does in
+#          security/kyverno/ — included so this repo demonstrates BOTH
+#          major Kubernetes policy engines, since real organizations
+#          standardize on one or the other (rarely both simultaneously —
+#          see README.md for the decision guide) and interviewers commonly
+#          ask about both.
+#
+# KEY DIFFERENCE FROM KYVERNO: Gatekeeper policies are written in Rego (Open
+# Policy Agent's own query/policy language), and require TWO objects: a
+# ConstraintTemplate (the reusable Rego logic + schema for its parameters)
+# and a Constraint (an instance of that template with specific parameter
+# values applied to specific resources) — Kyverno's ClusterPolicy is a
+# single, YAML-native object combining both concerns.
+#
+# PREREQUISITE: OPA Gatekeeper installed in-cluster:
+#   helm repo add gatekeeper https://open-policy-agent.github.io/gatekeeper/charts
+#   helm install gatekeeper gatekeeper/gatekeeper -n gatekeeper-system --create-namespace
+# =============================================================================
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        # Defines the PARAMETERS a Constraint instance of this template can
+        # set — this template is reusable for ANY set of required labels,
+        # not hardcoded to this app's specific labels (that specificity
+        # lives in the Constraint object below).
+        openAPIV3Schema:
+          type: object
+          properties:
+            labels:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+
+        violation[{"msg": msg}] {
+          provided := {label | input.review.object.metadata.labels[label]}
+          required := {label | label := input.parameters.labels[_]}
+          missing := required - provided
+          count(missing) > 0
+          msg := sprintf("Missing required labels: %v", [missing])
+        }
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: require-part-of-and-name-labels
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  enforcementAction: dryrun    # Gatekeeper's audit-only mode — same rollout caution as Kyverno's "Audit" (see security/kyverno/require-trusted-registry.yaml)
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+    namespaces: ["webapp-prod"]
+  parameters:
+    labels: ["app.kubernetes.io/name", "app.kubernetes.io/part-of"]
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl apply` on the Constraint fails with "no matches for kind
+#    K8sRequiredLabels":
+#    -> The ConstraintTemplate must be applied FIRST and Gatekeeper needs a
+#       few seconds to generate the corresponding CRD from it before any
+#       Constraint instance of that kind can be created — a common
+#       "applied both in the same kubectl apply -f, one failed" ordering
+#       bug. Apply the template, wait for `kubectl get crd
+#       k8srequiredlabels.constraints.gatekeeper.sh` to exist, then apply
+#       the Constraint.
+#
+# 2. Violations aren't showing up anywhere with enforcementAction: dryrun:
+#    -> `kubectl get k8srequiredlabels require-part-of-and-name-labels -o
+#       yaml` — violations populate under `.status.violations`, not as
+#       events or logs; this is the Gatekeeper-specific place to look
+#       (different from Kyverno's separate PolicyReport objects).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Kyverno vs OPA Gatekeeper — how would you choose between them for a
+#    new organization?
+# A: Kyverno: policies are plain Kubernetes YAML (pattern-matching syntax
+#    or JMESPath-like expressions), no new language to learn, and it
+#    natively supports validate/mutate/generate in one unified model —
+#    generally faster to onboard a Kubernetes-fluent platform team onto.
+#    OPA Gatekeeper: policies are Rego, OPA's general-purpose policy
+#    language also used far beyond Kubernetes (API gateways, CI/CD gates,
+#    Terraform plan review via conftest — see cicd/) — the right choice
+#    when an org wants ONE policy language and tool spanning multiple
+#    systems, at the cost of Rego's steeper learning curve versus
+#    Kyverno's YAML-native approach. Most orgs pick one, not both
+#    simultaneously, to avoid maintaining two separate policy DSLs and
+#    two separate audit/reporting surfaces for overlapping concerns.
+# =============================================================================

@@ -1,0 +1,159 @@
+# =============================================================================
+# FILE: monitoring/prometheus/prometheus-rules.yaml
+# PURPOSE: Alerting rules as a Kubernetes-native CRD (PrometheusRule),
+#          picked up automatically by the Prometheus Operator (same
+#          `release:` label mechanism as ServiceMonitors) — no manual
+#          reload, no editing a shared rules.yml.
+# =============================================================================
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: webapp-alerts
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: webapp.availability
+      rules:
+        - alert: BackendHighErrorRate
+          expr: |
+            sum(rate(http_requests_total{namespace="webapp-prod",job="backend",code=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{namespace="webapp-prod",job="backend"}[5m]))
+            > 0.05
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Backend 5xx error rate above 5%"
+            description: >-
+              Backend API 5xx error rate has been above 5% for 5 minutes.
+              Check recent deploys (kubectl rollout history deployment/backend
+              -n webapp-prod) and pod logs.
+
+        - alert: BackendPodCrashLooping
+          expr: |
+            increase(kube_pod_container_status_restarts_total{namespace="webapp-prod",container="backend"}[15m]) > 3
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Backend pod restarting repeatedly"
+            description: "{{ $labels.pod }} has restarted more than 3 times in 15 minutes."
+
+        - alert: BackendHPAMaxedOut
+          expr: |
+            kube_horizontalpodautoscaler_status_current_replicas{namespace="webapp-prod",horizontalpodautoscaler="backend-hpa"}
+            >=
+            kube_horizontalpodautoscaler_spec_max_replicas{namespace="webapp-prod",horizontalpodautoscaler="backend-hpa"}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Backend HPA at max replicas for 10+ minutes"
+            description: >-
+              backend-hpa has been at its configured maxReplicas ceiling for
+              over 10 minutes — either raise maxReplicas or investigate
+              unexpected load (see kubernetes/base/autoscaling/backend-hpa.yaml).
+
+    - name: webapp.database
+      rules:
+        - alert: MySQLDown
+          expr: 'up{namespace="webapp-prod",job="mysql-servicemonitor"} == 0'
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "MySQL is down"
+            description: "mysqld_exporter target has been unreachable for 2 minutes."
+
+        - alert: MySQLConnectionsNearLimit
+          expr: |
+            mysql_global_status_threads_connected{namespace="webapp-prod"}
+            /
+            mysql_global_variables_max_connections{namespace="webapp-prod"}
+            > 0.8
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "MySQL connections above 80% of max_connections"
+            description: >-
+              Check src/server.js's connectionLimit (currently 10 per
+              backend pod × replica count) against mysql-config's
+              max_connections — a runaway replica count via HPA can exhaust
+              MySQL's connection budget even if each pod behaves correctly.
+
+        - alert: MySQLSlowQueries
+          expr: 'rate(mysql_global_status_slow_queries{namespace="webapp-prod"}[5m]) > 5'
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Elevated MySQL slow query rate"
+
+    - name: webapp.capacity
+      rules:
+        - alert: PVCNearlyFull
+          expr: |
+            kubelet_volume_stats_available_bytes{namespace="webapp-prod"}
+            /
+            kubelet_volume_stats_capacity_bytes{namespace="webapp-prod"}
+            < 0.15
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "PVC {{ $labels.persistentvolumeclaim }} below 15% free space"
+            description: >-
+              MySQL's PVC (StorageClass allowVolumeExpansion: true) can be
+              grown without downtime: edit the PVC's
+              spec.resources.requests.storage and re-apply.
+
+        - alert: PodMemoryNearLimit
+          expr: |
+            sum by (pod) (container_memory_working_set_bytes{namespace="webapp-prod"})
+            /
+            sum by (pod) (kube_pod_container_resource_limits{namespace="webapp-prod",resource="memory"})
+            > 0.9
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.pod }} using over 90% of its memory limit"
+            description: "Risk of imminent OOMKill — check for a memory leak or undersized limits.memory."
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl apply` succeeds but alerts never fire even when clearly
+#    broken:
+#    -> Check the `release: kube-prometheus-stack` label matches your
+#       actual Helm release name (same gotcha as ServiceMonitors), and
+#       confirm the metric names in `expr:` actually exist:
+#       `kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090`
+#       then check http://localhost:9090/graph for the raw metric.
+#
+# 2. BackendHighErrorRate references `http_requests_total` — this metric
+#    doesn't exist yet:
+#    -> Same gap flagged in servicemonitor/README.md: the sample Express
+#       app doesn't yet expose Prometheus metrics. Add `prom-client` with
+#       an http_requests_total counter middleware before this rule
+#       produces real signal — written now so the ALERTING DESIGN is
+#       complete and correct, ready the moment the app instrumentation
+#       lands, rather than skipped as a placeholder.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why alert on "HPA at max replicas for 10 minutes" as its own signal,
+#    separate from a general high-latency/high-error alert?
+# A: It's a distinct, actionable failure mode: the AUTOSCALER did its job
+#    correctly (added replicas) but ran out of ceiling — the fix is either
+#    "raise maxReplicas" (if it's legitimate growth) or "investigate why
+#    load looks like this" (if something's abnormally hammering the
+#    service), which is a different response than debugging application
+#    errors. Bundling it into a generic "something's wrong" alert would
+#    obscure which of those two very different playbooks applies.
+# =============================================================================

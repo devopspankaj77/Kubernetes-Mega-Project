@@ -1,0 +1,35 @@
+# =============================================================================
+# FILE: kubernetes/overlays/stage/namespace.yaml
+# PURPOSE: See kubernetes/overlays/dev/namespace.yaml's header for why this
+#          is a standalone copy rather than derived from Namespace/. Sized
+#          to closely match prod (not scaled down like dev/qa/uat) since
+#          stage's entire purpose is validating prod-like behavior —
+#          capacity testing, soak testing, final smoke tests — before a
+#          real production rollout.
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: webapp-stage
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+    environment: stage
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: webapp-quota
+  namespace: webapp-stage
+spec:
+  hard:
+    requests.cpu: "6"
+    requests.memory: 12Gi
+    limits.cpu: "12"
+    limits.memory: 24Gi
+    pods: "40"
+    persistentvolumeclaims: "10"
+    requests.storage: 150Gi

@@ -1,0 +1,21 @@
+# =============================================================================
+# FILE: kubernetes/base/rbac/kustomization.yaml
+# PURPOSE: Only wires in the NAMESPACE-SCOPED rbac objects here.
+#
+# clusterrole-clusterrolebinding.yaml is DELIBERATELY excluded: the base
+# kustomization.yaml sets `namespace: webapp-prod` as a transform applied
+# to every namespaced resource it includes — which would forcibly rewrite
+# prometheus-sa's namespace from `monitoring` to `webapp-prod`, silently
+# breaking the whole point of that example (a cluster-wide reader living
+# in its own monitoring namespace). Cluster-scoped RBAC is applied
+# separately and explicitly:
+#   kubectl apply -f kubernetes/base/rbac/clusterrole-clusterrolebinding.yaml
+# This mirrors the same reasoning documented in Namespace/README.md for
+# why cluster-scoped objects are never silently swept into a namespaced
+# Kustomize build.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - serviceaccounts.yaml
+  - role-rolebinding.yaml

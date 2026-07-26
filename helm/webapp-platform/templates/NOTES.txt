@@ -1,0 +1,49 @@
+{{- /*
+FILE: helm/webapp-platform/templates/NOTES.txt
+Rendered and printed to the terminal after `helm install`/`helm upgrade`.
+Keep this SHORT and ACTIONABLE — this is what an engineer actually reads
+right after deploying, not documentation (that's README.md/docs/).
+*/ -}}
+webapp-platform ({{ .Chart.AppVersion }}) has been deployed to namespace
+"{{ .Values.global.namespace }}".
+
+{{- if not (lookup "v1" "Secret" .Values.global.namespace .Values.mysql.auth.existingSecret) }}
+
+⚠️  WARNING: Secret "{{ .Values.mysql.auth.existingSecret }}" was not found
+   in namespace "{{ .Values.global.namespace }}" at install time. The
+   backend and mysql pods will CrashLoopBackOff until it exists. Create it
+   with:
+
+     kubectl create secret generic {{ .Values.mysql.auth.existingSecret }} \
+       --namespace {{ .Values.global.namespace }} \
+       --from-literal=MYSQL_ROOT_PASSWORD="$(openssl rand -base64 24)" \
+       --from-literal=MYSQL_APP_PASSWORD="$(openssl rand -base64 24)" \
+       --from-literal=DB_USER=app_user \
+       --from-literal=DB_PASSWORD="$(openssl rand -base64 24)"
+
+   ...or wire up External Secrets Operator per
+   kubernetes/base/secret/README.md for a real production install (this
+   chart deliberately never creates Secret material itself — see
+   helm/README.md's "Secrets and Helm" section for why).
+{{- end }}
+
+{{- if not .Values.serviceMonitor.enabled }}
+
+ℹ️  serviceMonitor.enabled is false — metrics won't be scraped by
+   Prometheus until you install the monitoring stack (monitoring/README.md)
+   and re-run:
+     helm upgrade {{ .Release.Name }} . --reuse-values --set serviceMonitor.enabled=true
+{{- end }}
+
+Check rollout status:
+  kubectl rollout status deployment/frontend -n {{ .Values.global.namespace }}
+  kubectl rollout status deployment/backend  -n {{ .Values.global.namespace }}
+  kubectl rollout status statefulset/mysql   -n {{ .Values.global.namespace }}
+
+{{- if .Values.ingress.enabled }}
+
+Application URL: https://{{ .Values.ingress.host }}
+(DNS must point at your ingress controller's external IP/LB before TLS
+issuance via {{ .Values.ingress.clusterIssuer }} will succeed — see
+security/cert-manager-clusterissuer.yaml's troubleshooting notes.)
+{{- end }}

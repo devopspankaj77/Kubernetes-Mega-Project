@@ -1,0 +1,52 @@
+# =============================================================================
+# FILE: helm/webapp-platform/Chart.yaml
+# PURPOSE: Chart metadata. This chart is the PACKAGED/PARAMETERIZED
+#          equivalent of kubernetes/base + kubernetes/overlays — same
+#          underlying application, different distribution mechanism. See
+#          helm/README.md for the concrete tradeoffs and when to reach for
+#          Helm vs. Kustomize in this repo.
+# =============================================================================
+apiVersion: v2
+name: webapp-platform
+description: >-
+  A production-grade Helm chart deploying a three-tier web application
+  (React frontend, Node/Express backend, MySQL database) with full
+  observability, security, and autoscaling built in.
+type: application
+
+# Chart version (this packaging's own version) vs appVersion (the
+# application's version) are DELIBERATELY INDEPENDENT — a chart-only fix
+# (e.g. correcting a probe timeout in templates/) bumps `version` without
+# touching `appVersion`; a new application release bumps `appVersion`
+# without necessarily needing a chart change at all.
+version: 1.4.2
+appVersion: "1.4.2"
+
+keywords:
+  - kubernetes
+  - react
+  - nodejs
+  - mysql
+  - webapp-platform
+
+home: https://github.com/your-org/nginx-k8s-lab
+sources:
+  - https://github.com/your-org/nginx-k8s-lab
+
+maintainers:
+  - name: Platform Engineering
+    email: platform-team@example.com
+
+# --- Chart dependencies ---
+# Deliberately NOT depending on subcharts for Prometheus/Grafana/Loki/
+# cert-manager/Kyverno/Falco here — those are cluster-wide, shared
+# infrastructure installed ONCE per cluster (see monitoring/README.md,
+# security/README.md), not per-application-release concerns. Bundling them
+# as chart dependencies would mean every `helm install` of THIS app
+# tries to also (re)install cluster-wide Prometheus, which is wrong at
+# the ownership level — those are platform-team-owned, this chart is
+# app-team-owned.
+dependencies: []
+
+annotations:
+  category: Application

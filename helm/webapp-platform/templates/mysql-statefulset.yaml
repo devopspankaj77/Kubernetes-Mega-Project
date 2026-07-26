@@ -1,0 +1,143 @@
+{{- if .Values.mysql.enabled }}
+# =============================================================================
+# TEMPLATE: mysql-statefulset.yaml
+# Parameterized equivalent of kubernetes/base/storage/mysql-statefulset.yaml.
+# =============================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- include "webapp-platform.labels" . | nindent 4 }}
+    {{- include "webapp-platform.selectorLabels" (dict "component" "mysql" "root" .) | nindent 4 }}
+spec:
+  serviceName: mysql-headless
+  replicas: {{ .Values.mysql.replicaCount }}
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "webapp-platform.selectorLabels" (dict "component" "mysql" "root" .) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "webapp-platform.labels" . | nindent 8 }}
+        {{- include "webapp-platform.selectorLabels" (dict "component" "mysql" "root" .) | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      priorityClassName: {{ .Values.priorityClassName }}
+      initContainers:
+        - name: fix-permissions
+          image: busybox:1.36.1
+          command: ["sh", "-c", "chown -R 999:999 /var/lib/mysql && chmod 700 /var/lib/mysql"]
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "FOWNER"]
+          volumeMounts:
+            - name: mysql-data
+              mountPath: /var/lib/mysql
+      containers:
+        - name: mysql
+          image: {{ include "webapp-platform.image" (dict "root" . "repository" .Values.mysql.image.repository "tag" .Values.mysql.image.tag) }}
+          imagePullPolicy: {{ .Values.mysql.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: mysql
+              containerPort: 3306
+          envFrom:
+            - secretRef:
+                name: {{ .Values.mysql.auth.existingSecret }}
+          startupProbe:
+            exec:
+              command: ["mysqladmin", "ping", "-h", "127.0.0.1"]
+            failureThreshold: 30
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["mysqladmin", "ping", "-h", "127.0.0.1"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "mysql -h 127.0.0.1 -u root -p\"$MYSQL_ROOT_PASSWORD\" -e 'SELECT 1'"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.mysql.resources | nindent 12 }}
+          volumeMounts:
+            - name: mysql-data
+              mountPath: /var/lib/mysql
+            - name: mysql-config
+              mountPath: /etc/mysql/conf.d/overrides.cnf
+              subPath: overrides.cnf
+              readOnly: true
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+        {{- if .Values.mysql.exporter.enabled }}
+        - name: mysqld-exporter
+          image: {{ .Values.mysql.exporter.image }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.mysql.auth.existingSecret }}
+                  key: MYSQL_ROOT_PASSWORD
+            - name: DATA_SOURCE_NAME
+              value: "root:$(MYSQL_ROOT_PASSWORD)@(127.0.0.1:3306)/"
+          ports:
+            - name: metrics
+              containerPort: 9104
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 100m, memory: 128Mi }
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 15
+        {{- end }}
+      terminationGracePeriodSeconds: 60
+      volumes:
+        - name: mysql-config
+          configMap:
+            name: mysql-config
+  volumeClaimTemplates:
+    - metadata:
+        name: mysql-data
+        labels:
+          {{- include "webapp-platform.selectorLabels" (dict "component" "mysql" "root" .) | nindent 10 }}
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: {{ .Values.mysql.persistence.storageClassName }}
+        resources:
+          requests:
+            storage: {{ .Values.mysql.persistence.size }}
+{{- end }}

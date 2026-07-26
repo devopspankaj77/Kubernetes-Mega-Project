@@ -1,0 +1,78 @@
+# =============================================================================
+# FILE: kubernetes/base/rbac/clusterrole-clusterrolebinding.yaml
+# PURPOSE: Cluster-scoped RBAC example — the permission set Prometheus (or
+#          any cluster-wide metrics scraper) needs to discover scrape
+#          targets ACROSS every namespace, not just webapp-prod. This is
+#          the canonical case for ClusterRole/ClusterRoleBinding instead of
+#          Role/RoleBinding: the SAME ServiceAccount needs to read pods/
+#          services/endpoints in namespaces it doesn't "belong" to.
+#
+# NOTE: If you install kube-prometheus-stack via Helm (monitoring/,
+# Phase 6), it ALREADY creates equivalent RBAC automatically — this file
+# exists as the worked reference example the spec asked for, and as a
+# fallback if you run Prometheus without the full Helm chart.
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-reader
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "nodes/metrics", "services", "endpoints", "pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "watch"]
+  - nonResourceURLs: ["/metrics"]
+    verbs: ["get"]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-sa
+  namespace: monitoring       # lives in the monitoring namespace, reads INTO webapp-prod and everywhere else
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-reader-binding
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-sa
+    namespace: monitoring
+roleRef:
+  kind: ClusterRole
+  name: prometheus-reader
+  apiGroup: rbac.authorization.k8s.io
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Prometheus targets page shows a webapp-prod ServiceMonitor's targets
+#    as "down" with a 403/Forbidden in the Prometheus pod's logs:
+#    -> This ClusterRole/Binding is missing or scoped to the wrong
+#       ServiceAccount — `kubectl auth can-i get pods --as=system:
+#       serviceaccount:monitoring:prometheus-sa -n webapp-prod` to verify.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does Prometheus specifically need ClusterRole rather than a Role
+#    per namespace?
+# A: A single Prometheus instance/ServiceAccount typically scrapes targets
+#    across the ENTIRE cluster (every namespace's ServiceMonitors), not
+#    just one app's namespace. Using per-namespace Roles would mean a
+#    separate RoleBinding per namespace referencing the same ClusterRole
+#    (also valid, and arguably tighter, but operationally heavier to
+#    maintain as namespaces are added) — a single ClusterRoleBinding is
+#    the simpler, standard pattern when the workload's job is inherently
+#    cluster-wide by design.
+# =============================================================================

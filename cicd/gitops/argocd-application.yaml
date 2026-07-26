@@ -1,0 +1,115 @@
+# =============================================================================
+# FILE: cicd/gitops/argocd-application.yaml
+# PURPOSE: A single ArgoCD Application, tracking ONE environment
+#          (webapp-prod). Shown as the foundational pattern before
+#          argocd-applicationset.yaml, which generates one of these PER
+#          environment automatically instead of hand-maintaining five
+#          near-identical copies.
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: webapp-prod
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+  # finalizer ensures ArgoCD properly cascades deletion of everything this
+  # Application manages if the Application object itself is ever deleted
+  # — without it, deleting the Application orphans every resource it
+  # created instead of cleaning them up.
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: webapp-platform
+
+  source:
+    repoURL: "https://github.com/your-org/nginx-k8s-lab.git"
+    targetRevision: main
+    path: kubernetes/overlays/prod
+
+  destination:
+    server: "https://kubernetes.default.svc"
+    namespace: webapp-prod
+
+  syncPolicy:
+    # automated sync is intentionally NOT enabled for prod by default —
+    # see the syncPolicy comparison across environments in
+    # argocd-applicationset.yaml; prod requires a human (or an explicit
+    # CI/CD-triggered `argocd app sync`) to promote, matching the
+    # manual-approval gate already required in every cicd/*/*.yml pipeline
+    # before a production deploy.
+    automated: null
+    syncOptions:
+      - CreateNamespace=false   # namespace is managed explicitly via kubernetes/overlays/prod/namespace.yaml, not auto-created by ArgoCD
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true          # delete removed resources LAST, after new/updated resources are healthy — avoids a brief gap where neither old nor new resource exists
+    retry:
+      limit: 3
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m
+
+  # Sync waves: control ORDER within a single sync, not just "apply
+  # everything simultaneously." Lower numbers sync first. Expressed via
+  # the `argocd.argoproj.io/sync-wave` annotation on individual resources
+  # (added to key manifests below) rather than here — this Application
+  # object doesn't itself declare waves, it just respects whatever
+  # annotations exist in the tracked manifests.
+  #
+  # This app's implicit wave order (see annotations added in
+  # kubernetes/overlays/prod/*.yaml — see note at bottom of this file):
+  #   wave -1: Namespace, ResourceQuota (must exist before anything else)
+  #   wave  0: ConfigMap, Secret, StorageClass (config/storage before workloads)
+  #   wave  1: StatefulSet (mysql) — database before the app tier that depends on it
+  #   wave  2: Deployment (frontend, backend) — app tier after its dependency is up
+  #   wave  3: Ingress, HPA, PDB, NetworkPolicy — policy/routing layered on top once workloads exist
+
+  # Health checks: ArgoCD has built-in health assessment for standard
+  # Kubernetes kinds (Deployment healthy = desired replicas available;
+  # StatefulSet healthy = ready replicas match spec, etc.) — no
+  # customization needed for anything in this repo, since we use only
+  # well-known kinds. A custom health.lua check would only be needed for
+  # CRDs ArgoCD doesn't recognize out of the box (none in this repo's
+  # deploy path — ServiceMonitor/PrometheusRule are handled fine by
+  # ArgoCD's built-in health assessment for Prometheus Operator CRDs).
+
+# =============================================================================
+# NOTE ON SYNC WAVES: this repo's kubernetes/overlays/*/kustomization.yaml
+# files don't currently set sync-wave annotations (Kustomize's ordering
+# within a single `kubectl apply -k` already handles dependency order
+# correctly via Kubernetes' own admission behavior — e.g. a Deployment
+# referencing a Secret that doesn't exist YET still gets created
+# successfully, since Kubernetes doesn't validate Secret existence at Pod
+# spec admission time, only at container start). Sync waves become
+# necessary when ArgoCD's sync must be split across genuinely separate,
+# sequential phases — e.g. running a database migration Job (wave 0)
+# BEFORE the application Deployment that depends on the new schema (wave
+# 1). This repo doesn't currently have that requirement, but the
+# annotation pattern for when you do:
+#   metadata:
+#     annotations:
+#       argocd.argoproj.io/sync-wave: "-1"
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Application shows "OutOfSync" but manually looks correct:
+#    -> `argocd app diff webapp-prod` shows the EXACT field-level drift.
+#       Common cause: something was `kubectl edit`ed directly against the
+#       cluster, bypassing Git — GitOps' whole premise is that direct
+#       kubectl edits are drift to be corrected, not a legitimate change;
+#       `argocd app sync` will REVERT it back to match Git.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why is `automated` sync disabled for prod but reasonable for dev?
+# A: Automated sync means "the moment Git changes, ArgoCD applies it
+#    immediately, with no human in the loop." For dev, that IS the
+#    desired fast-feedback workflow. For prod, that would bypass every
+#    approval gate the CI/CD pipeline enforces (manual approval stage,
+#    stage-environment validation) — the Application would auto-deploy
+#    the instant someone merged to main, regardless of whether stage
+#    passed. Prod sync should be explicitly TRIGGERED (by a human or by
+#    the CI/CD pipeline's own final stage, after all gates passed), never
+#    automatic.
+# =============================================================================

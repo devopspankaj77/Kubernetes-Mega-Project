@@ -1,0 +1,74 @@
+# =============================================================================
+# FILE: kubernetes/base/servicemonitor/backend-servicemonitor.yaml
+# PURPOSE: Tells the Prometheus Operator (installed via kube-prometheus-
+#          stack, see monitoring/, Phase 6) to automatically discover and
+#          scrape the backend's /metrics endpoint — no manual edits to
+#          Prometheus's scrape config required; ServiceMonitor is watched
+#          and reconciled continuously.
+#
+# PREREQUISITE: Prometheus Operator CRDs installed (ServiceMonitor is a
+# Custom Resource, not a built-in Kubernetes type) — see monitoring/README.md.
+#
+# STATUS: fully wired. website/backend/src/server.js instruments
+# `prom-client` (default Node process metrics + a cardinality-safe
+# http_requests_total counter and http_request_duration_seconds
+# histogram, using req.route.path rather than req.path as the label to
+# avoid one time series per unique ID) and serves it at GET /metrics —
+# verified locally (curl http://localhost:3000/metrics) before this file
+# was finalized.
+# =============================================================================
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: backend-servicemonitor
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: webapp-platform
+    # This label is what Prometheus's own ServiceMonitorSelector (configured
+    # in monitoring/prometheus-values.yaml) watches for — Prometheus does
+    # NOT auto-discover every ServiceMonitor cluster-wide by default; it
+    # only picks up ones matching its configured label selector. Forgetting
+    # this label is the #1 reason "I created a ServiceMonitor but
+    # Prometheus never scrapes it."
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend   # selects the backend Service (not the pod directly — ServiceMonitor targets Services)
+  namespaceSelector:
+    matchNames:
+      - webapp-prod
+  endpoints:
+    - port: http                # matches the Service's named port (kubernetes/base/service/backend-service.yaml)
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. ServiceMonitor exists but doesn't show up in Prometheus's Service
+#    Discovery / Targets page at all:
+#    -> Missing the `release: kube-prometheus-stack` label (or whatever
+#       your Prometheus's serviceMonitorSelector actually requires — check
+#       `kubectl get prometheus -n monitoring -o yaml | grep -A5
+#       serviceMonitorSelector`). The ServiceMonitor CRD existing in
+#       etcd is not enough; Prometheus must be configured to WATCH it.
+#
+# 2. Target shows up but state is "down" with connection refused:
+#    -> The backend app doesn't actually serve /metrics yet (see
+#       prerequisite note above), or the Service's named port `http`
+#       doesn't match what's defined in backend-service.yaml.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does ServiceMonitor target a Service instead of Pods directly?
+# A: Targeting the Service means Prometheus's scrape target discovery
+#    automatically tracks the Service's endpoint list — as pods scale
+#    up/down via HPA, are rescheduled, or rolled out, the ServiceMonitor
+#    needs zero changes; it always scrapes whatever's currently healthy
+#    and routable, exactly mirroring how real traffic reaches the app
+#    (PodMonitor exists for the less common case of wanting to scrape pods
+#    that intentionally have NO Service in front of them).
+# =============================================================================

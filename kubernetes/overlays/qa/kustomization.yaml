@@ -1,0 +1,149 @@
+# =============================================================================
+# FILE: kubernetes/overlays/qa/kustomization.yaml
+# PURPOSE: First environment where images are IMMUTABLY tagged (unlike
+#          dev's mutable `:dev` tag) — QA exists specifically to validate a
+#          SPECIFIC, pinned release candidate build before it's promoted
+#          further, so the tag must be deterministic, not "whatever's
+#          newest right now."
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: webapp-qa
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+labels:
+  - pairs:
+      environment: qa
+    includeSelectors: false
+
+images:
+  - name: your-registry.example.com/frontend
+    newTag: 1.4.2-rc.3
+  - name: your-registry.example.com/backend
+    newTag: 1.4.2-rc.3
+  - name: your-registry.example.com/mysql-app
+    newTag: 1.4.2-rc.3
+
+replicas:
+  - name: frontend
+    count: 2
+  - name: backend
+    count: 2
+
+patches:
+  - target:
+      kind: Deployment
+      name: backend
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 100m, memory: 192Mi }
+          limits: { cpu: 500m, memory: 384Mi }
+  - target:
+      kind: Deployment
+      name: frontend
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 50m, memory: 64Mi }
+          limits: { cpu: 200m, memory: 128Mi }
+  - target:
+      kind: StatefulSet
+      name: mysql
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 200m, memory: 512Mi }
+          limits: { cpu: "1", memory: 1Gi }
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 10Gi
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: backend-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 5
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: frontend-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 4
+
+  # With replicas: 2, minAvailable: 2 would block ALL voluntary
+  # disruption (same trap as dev at replicas:1) — 1 is the correct floor
+  # here, guaranteeing at least one pod survives a node drain.
+  - target:
+      kind: PodDisruptionBudget
+      name: backend-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 1
+  - target:
+      kind: PodDisruptionBudget
+      name: frontend-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 1
+
+  - target:
+      kind: Ingress
+      name: webapp-ingress
+    patch: |
+      - op: replace
+        path: /metadata/annotations/cert-manager.io~1cluster-issuer
+        value: letsencrypt-staging
+      - op: replace
+        path: /spec/rules/0/host
+        value: qa.webapp.example.com
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: qa.webapp.example.com
+
+  - target:
+      kind: ConfigMap
+      name: frontend-config
+    patch: |
+      - op: add
+        path: /data/environment
+        value: qa
+
+# =============================================================================
+# APPLY: kubectl apply -k kubernetes/overlays/qa
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Image pull fails with "manifest unknown" for the -rc.3 tag:
+#    -> QA's image tag must be bumped EVERY promotion by whatever created
+#       this release candidate (see cicd/'s QA deploy stage) — unlike dev's
+#       self-updating `:dev` tag, this file's `newTag` value is a manual
+#       (or CI-automated) edit per release candidate, by design.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does QA use a pinned RC tag instead of tracking `:latest` like dev?
+# A: QA's entire purpose is validating a SPECIFIC build before promoting it
+#    further — if the tag silently changed underneath a QA test run
+#    (because someone merged a new commit mid-testing), you could sign off
+#    on a totally different artifact than the one that ends up promoted to
+#    stage/prod. Determinism here is the whole point.
+# =============================================================================

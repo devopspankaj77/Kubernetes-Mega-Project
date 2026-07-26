@@ -1,0 +1,102 @@
+# =============================================================================
+# FILE: kubernetes/base/pdb/pdb.yaml
+# PURPOSE: Limits how many pods of a workload can be VOLUNTARILY disrupted
+#          at once — node drains (cluster upgrades, node autoscaler
+#          scale-down), `kubectl drain`, and cluster-autoscaler consolidation.
+#          PDB does NOT protect against involuntary disruption (node
+#          hardware failure, kernel panic, OOM kill) — nothing can prevent
+#          those; PDB only governs disruptions Kubernetes ITSELF initiates
+#          and can therefore choose to delay/sequence.
+# =============================================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend-pdb
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  # minAvailable (not maxUnavailable) chosen so this stays correct even if
+  # someone later changes the Deployment's replica count or the HPA scales
+  # it — "at least 2 available" is meaningful at 3 replicas AND at 15.
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: frontend-pdb
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+---
+# MySQL: minAvailable: 0 with a SINGLE replica would mean "no protection at
+# all" — but since mysql is a single-instance StatefulSet, there IS no
+# redundancy to preserve during a voluntary disruption. This PDB doesn't
+# prevent the one MySQL pod from ever being drained (that would make the
+# node undrainable forever, blocking legitimate cluster maintenance) — its
+# real purpose is `maxUnavailable: 0` combined with monitoring/alerting on
+# PDB-blocked drains, so an operator gets a chance to intervene manually
+# (e.g. run a manual failover or take a backup first) rather than a node
+# drain silently taking MySQL down with zero warning.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mysql-pdb
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl drain <node>` hangs, never completes:
+#    -> A PDB is blocking eviction of a pod on that node because evicting
+#       it would violate minAvailable/maxUnavailable. `kubectl get pdb -A`
+#       to see which PDB is at its limit
+#       (`ALLOWED DISRUPTIONS: 0`). This is the PDB working as intended —
+#       don't force-delete the pod to "fix" the hang without understanding
+#       why it's blocked first (you may be about to cause an outage).
+#
+# 2. Node upgrade/cluster-autoscaler scale-down stuck on the mysql node:
+#    -> Expected given maxUnavailable: 0 on mysql-pdb. This requires manual
+#       intervention: a planned maintenance window, a manual failover to a
+#       standby (if you've adopted a real HA MySQL setup per storage/
+#       README.md), or in the single-instance case, accepting a brief
+#       planned outage and temporarily deleting the PDB for that window.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: What's the difference between what a PDB protects against and what a
+#    readinessProbe / replica count protects against?
+# A: Replica count + readinessProbe handle ongoing availability under
+#    normal operation and involuntary failures (a pod crashes, gets
+#    rescheduled). A PDB specifically constrains Kubernetes' OWN voluntary
+#    disruption actions (node drains, cluster-autoscaler consolidation,
+#    `kubectl drain`) so that maintenance operations can't simultaneously
+#    evict enough replicas to violate your minimum availability — it's the
+#    guardrail that stops "routine node maintenance" from becoming "the
+#    outage."
+#
+# Q: Why minAvailable instead of maxUnavailable for the app tiers here?
+# A: Both are valid; minAvailable is chosen because it reads as an
+#    absolute floor that stays meaningful even as replica count changes
+#    (e.g. via HPA) — "at least 2 must remain" is unambiguous at any scale,
+#    whereas maxUnavailable: 1 means something very different at 3
+#    replicas (66% available) versus 15 replicas (93% available).
+# =============================================================================

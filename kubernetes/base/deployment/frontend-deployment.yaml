@@ -1,0 +1,237 @@
+# =============================================================================
+# FILE: kubernetes/base/deployment/frontend-deployment.yaml
+# PURPOSE: Deploys the React SPA (served by nginx-unprivileged). Stateless,
+#          horizontally scalable — this is why it's a Deployment, not a
+#          StatefulSet (contrast with kubernetes/base/storage/mysql-
+#          statefulset.yaml).
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: webapp-platform
+    app.kubernetes.io/component: web
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5     # how many old ReplicaSets kubectl rollout undo can go back to
+
+  # --- Rolling update strategy ---
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0        # never drop below desired replica count during a rollout — zero-downtime
+      maxSurge: 1               # add at most 1 extra pod above `replicas` while rolling
+
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: frontend
+        app.kubernetes.io/part-of: webapp-platform
+      annotations:
+        # Forces a checksum of the mounted ConfigMap into the pod template
+        # so `kubectl apply` on a ConfigMap content change actually
+        # triggers a rolling restart (see configmap/README.md — plain
+        # ConfigMap refs do NOT auto-restart pods; this annotation pattern,
+        # combined with Kustomize's configMapGenerator hash suffixing, is
+        # how you get real config-driven rollouts).
+        checksum/config: "REPLACED_BY_KUSTOMIZE_CONFIGMAPGENERATOR_HASH"
+    spec:
+      priorityClassName: webapp-critical
+      terminationGracePeriodSeconds: 30
+
+      # --- Pod-level security context (Pod Security Standard: restricted) ---
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101          # nginx-unprivileged's built-in nginx user
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+
+      # --- Scheduling: spread replicas across nodes AND zones ---
+      affinity:
+        podAntiAffinity:
+          # Prefer (not require) that no two frontend pods land on the same
+          # node — "preferred" not "required" so a 3-node cluster running
+          # low on capacity can still schedule all 3 replicas rather than
+          # leaving one Pending forever over a soft preference.
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: frontend
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: frontend
+
+      # Example: pin to a node pool labeled for general web workloads
+      # (as opposed to a GPU/high-memory pool reserved for other services).
+      nodeSelector:
+        workload-type: general
+
+      # Example toleration: lets this pod schedule onto nodes tainted for
+      # spot/preemptible instances, since a stateless frontend tolerates
+      # occasional node preemption far better than the database does.
+      tolerations:
+        - key: "node-lifecycle"
+          operator: "Equal"
+          value: "spot"
+          effect: "NoSchedule"
+
+      # Init container example: fetches/validates the runtime-config.json
+      # is present before nginx starts, failing fast with a clear log line
+      # instead of nginx serving a 404 for it silently.
+      initContainers:
+        - name: verify-runtime-config
+          image: busybox:1.36.1
+          command:
+            - sh
+            - -c
+            - |
+              test -f /config/runtime-config.json || (echo "runtime-config.json missing!" && exit 1)
+              echo "runtime-config.json present, continuing"
+          volumeMounts:
+            - name: frontend-config
+              mountPath: /config
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+      containers:
+        - name: frontend
+          image: your-registry.example.com/frontend:1.4.2
+          imagePullPolicy: IfNotPresent
+
+          # --- Container-level security context ---
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true    # static file server needs no writes to its own image layer
+            capabilities:
+              drop: ["ALL"]
+
+          ports:
+            - name: http
+              containerPort: 8080
+
+          # No envFrom/env here by design: the frontend is a static SPA and
+          # gets ALL of its runtime configuration via the mounted
+          # runtime-config.json volume below, not environment variables —
+          # see kubernetes/base/configmap/README.md for why that split
+          # exists (env vars can't be injected into an already-built JS
+          # bundle at container start the way they can for a Node process).
+
+          volumeMounts:
+            - name: frontend-config
+              mountPath: /usr/share/nginx/html/runtime-config.json
+              subPath: runtime-config.json
+              readOnly: true
+            # readOnlyRootFilesystem: true means nginx needs writable dirs
+            # for its own runtime cache/pid files, provided via emptyDir:
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
+
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 10
+            periodSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+
+          lifecycle:
+            preStop:
+              exec:
+                # Give the Service/Ingress/kube-proxy time to stop routing
+                # NEW traffic to this pod before nginx actually stops —
+                # closes the classic "brief 502s during rollout" gap
+                # between endpoint removal propagation and pod termination.
+                command: ["sh", "-c", "sleep 10"]
+
+      volumes:
+        - name: frontend-config
+          configMap:
+            name: frontend-config
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-run
+          emptyDir: {}
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. New pods stuck Pending after a rollout, old pods still running:
+#    -> maxUnavailable: 0 + maxSurge: 1 means Kubernetes needs headroom for
+#       ONE extra pod above `replicas` while rolling. If the cluster has no
+#       spare capacity, the surge pod can't schedule and the rollout
+#       stalls. Check `kubectl describe rs` for scheduling events.
+#
+# 2. "Permission denied" writing to /var/cache/nginx:
+#    -> readOnlyRootFilesystem: true means EVERY directory nginx needs to
+#       write to must be an explicit emptyDir volume mount (as done here
+#       for /var/cache/nginx and /var/run) — forgetting one is the most
+#       common readOnlyRootFilesystem migration bug.
+#
+# 3. Brief 502s from the Ingress during every rollout despite maxUnavailable: 0:
+#    -> Missing/too-short preStop sleep. Endpoint removal from
+#       kube-proxy/Ingress controller is EVENTUALLY consistent, not
+#       instant — a pod can receive a request microseconds after
+#       Kubernetes decides to terminate it. The preStop sleep buys time for
+#       that propagation to complete before SIGTERM.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Difference between startupProbe, readinessProbe, and livenessProbe?
+# A: startupProbe gates the OTHER two — while it's failing, readiness/
+#    liveness aren't even evaluated, protecting slow-starting apps from
+#    being killed mid-boot. readinessProbe controls whether the pod
+#    receives traffic (failure = removed from Service endpoints, pod
+#    keeps running). livenessProbe controls whether the pod is restarted
+#    (failure = kubelet kills and recreates the container).
+#
+# Q: Why "preferred" pod anti-affinity instead of "required"?
+# A: "required" (hard) anti-affinity means a pod simply won't schedule at
+#    all if the constraint can't be satisfied — in a small cluster this can
+#    leave a replica permanently Pending. "preferred" (soft) achieves
+#    spread when possible without risking unschedulable pods when
+#    capacity is tight — appropriate for a stateless frontend where
+#    "prefer spread, but availability first" is the right tradeoff.
+# =============================================================================

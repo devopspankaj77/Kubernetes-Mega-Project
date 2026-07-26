@@ -1,0 +1,57 @@
+# =============================================================================
+# FILE: kubernetes/base/configmap/mysql-configmap.yaml
+# PURPOSE: Non-secret MySQL runtime tuning that's environment-specific
+#          (dev needs a tiny buffer pool; prod needs a large one). Baking
+#          this into the Docker image (docker/mysql/my.cnf) would force a
+#          new image build per environment — instead the image ships a
+#          SENSIBLE DEFAULT, and this ConfigMap can override it per overlay
+#          without touching the image at all.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-config
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: webapp-platform
+    app.kubernetes.io/component: config
+data:
+  overrides.cnf: |
+    [mysqld]
+    innodb_buffer_pool_size = 1G
+    max_connections         = 200
+
+# =============================================================================
+# HOW THIS IS CONSUMED
+# -----------------------------------------------------------------------------
+# Mounted into the MySQL StatefulSet at /etc/mysql/conf.d/overrides.cnf.
+# MySQL reads ALL *.cnf files in conf.d/ in filename-sorted order, with
+# later files overriding earlier ones — so this layers on top of the image's
+# baked-in docker/mysql/my.cnf (hardening.cnf) without replacing it.
+#
+# Per-environment overlays (kubernetes/overlays/dev, prod, etc.) patch THIS
+# ConfigMap's data via a Kustomize patch to shrink innodb_buffer_pool_size
+# for dev/qa (where nodes are small) and keep it large for prod.
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Config change doesn't take effect after `kubectl apply`:
+#    -> MySQL only reads conf.d/*.cnf files at PROCESS START. A
+#       volume-mounted ConfigMap updates the FILE on disk within the pod
+#       automatically, but mysqld itself must be restarted to re-read it:
+#       `kubectl rollout restart statefulset/mysql`.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why split MySQL config between the Docker image (my.cnf) and a
+#    Kubernetes ConfigMap (overrides.cnf) instead of putting it all in one
+#    place?
+# A: Security-critical, rarely-changing hardening settings (require_secure_
+#    transport, disabling local_infile, etc.) belong baked into the image so
+#    they can't be silently patched away by anyone with ConfigMap edit
+#    access. Performance-tuning settings that legitimately DIFFER per
+#    environment (buffer pool size sized to each environment's node
+#    capacity) belong in a ConfigMap so they can change per Kustomize
+#    overlay without a new image build/scan/sign cycle for a tuning change.
+# =============================================================================

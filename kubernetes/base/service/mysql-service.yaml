@@ -1,0 +1,54 @@
+# =============================================================================
+# FILE: kubernetes/base/service/mysql-service.yaml
+# PURPOSE: The app-facing, ordinary ClusterIP Service the backend actually
+#          connects to (DB_HOST=mysql.webapp-prod.svc.cluster.local in
+#          backend-configmap.yaml). This is DELIBERATELY SEPARATE from
+#          kubernetes/base/storage/mysql-headless-service.yaml, which
+#          exists only to give the StatefulSet pods stable per-pod DNS
+#          identity (mysql-0.mysql-headless...). Application code should
+#          never hardcode "mysql-0" — it should talk to the stable "mysql"
+#          Service name below, which (with replicas: 1 today) simply load-
+#          balances to the single pod, and would let you point application
+#          traffic at a PROXY (ProxySQL/read-write-split) later by changing
+#          only this Service's selector/backing, with zero app code changes.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Two Services (`mysql` and `mysql-headless`) both select the same pods
+#    — is that a conflict?
+#    -> No. Multiple Services CAN target the same Pod selector
+#       simultaneously; they serve different purposes (stable ordinal DNS
+#       vs. a normal load-balanced virtual IP) and don't interfere with
+#       each other.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why have BOTH a headless Service and a normal ClusterIP Service for
+#    the same StatefulSet?
+# A: The headless Service (`mysql-headless`, in storage/) exists solely to
+#    satisfy the StatefulSet's `serviceName` requirement, giving each pod
+#    an individually addressable DNS name for cases needing ordinal-
+#    specific access (e.g. an operator connecting a replica directly).
+#    The normal ClusterIP Service (`mysql`, here) is what application code
+#    actually connects to — a stable name that abstracts away individual
+#    pod identity, so scaling, failover, or swapping in a proxy later never
+#    requires changing DB_HOST in application config.
+# =============================================================================

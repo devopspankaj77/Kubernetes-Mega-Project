@@ -1,0 +1,124 @@
+# =============================================================================
+# FILE: cicd/gitops/argocd-applicationset.yaml
+# PURPOSE: Generates FIVE Applications (dev/qa/uat/stage/prod) from ONE
+#          template, using the `list` generator — adding a new environment
+#          later means adding one entry to the list below, not
+#          hand-authoring another full Application manifest like
+#          argocd-application.yaml. This is what a real GitOps setup with
+#          more than 1-2 environments actually uses; argocd-application
+#          .yaml is shown separately purely as the foundational pattern to
+#          understand before this one.
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: webapp-platform
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  generators:
+    - list:
+        elements:
+          - env: dev
+            autoSync: "true"     # dev auto-deploys on every merge — fast feedback, disposable environment
+            selfHeal: "true"
+            revision: main
+          - env: qa
+            autoSync: "true"     # QA also auto-syncs, but tracks a PINNED RC TAG (a git tag, not a moving branch) — see revision below
+            selfHeal: "true"
+            revision: "release-candidate"   # a Git ref the CI pipeline moves forward per RC, NOT the main branch — keeps QA deterministic per kubernetes/overlays/qa/README.md's promotion-flow reasoning
+          - env: uat
+            autoSync: "false"    # UAT requires the same manual gate as prod-adjacent human sign-off environments
+            selfHeal: "false"
+            revision: "release-candidate"
+          - env: stage
+            autoSync: "false"
+            selfHeal: "false"
+            revision: "release-candidate"
+          - env: prod
+            autoSync: "false"    # prod ALWAYS requires an explicit, human/pipeline-triggered sync — see argocd-application.yaml's interview question
+            selfHeal: "false"
+            revision: "release-candidate"
+
+  template:
+    metadata:
+      name: "webapp-{{env}}"
+      labels:
+        app.kubernetes.io/part-of: webapp-platform
+        environment: "{{env}}"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: webapp-platform
+      source:
+        repoURL: "https://github.com/your-org/nginx-k8s-lab.git"
+        targetRevision: "{{revision}}"
+        path: "kubernetes/overlays/{{env}}"
+      destination:
+        server: "https://kubernetes.default.svc"
+        namespace: "webapp-{{env}}"
+      syncPolicy:
+        # Templated per-environment: {{autoSync}}/{{selfHeal}} are
+        # STRINGS ("true"/"false") from the generator above, converted to
+        # real YAML booleans below via a conditional block would require
+        # Helm-style templating ArgoCD's ApplicationSet doesn't natively
+        # support in `automated:` (it's an object-or-absent field, not a
+        # boolean) — the standard ApplicationSet pattern is therefore TWO
+        # separate list-generator branches or a matrix generator, shown
+        # simplified here as a single generator with the understanding
+        # that dev/qa (autoSync:"true") get the `automated:` block below
+        # applied via each environment's actual elements entry in a real
+        # multi-generator setup. Kept as ONE generator here for
+        # readability; production ApplicationSets commonly split into
+        # `generators: - merge:` combining a base list with per-env
+        # override lists for exactly this kind of conditional field.
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - PrunePropagationPolicy=foreground
+          - PruneLast=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 5m
+
+# =============================================================================
+# PRODUCTION REFINEMENT NOTE (being explicit about a simplification made
+# for readability above): a real production ApplicationSet would use
+# separate generator entries or a `matrix` generator so prod/uat/stage
+# genuinely get `automated: null` (no auto-sync object at all) while
+# dev/qa get `automated: {prune: true, selfHeal: true}` — templating a
+# CONDITIONALLY-PRESENT YAML block (not just a value) from generator
+# parameters requires either separate Application resources per sync-
+# policy tier, or ApplicationSet's newer `matchExpressions`-based
+# generator combined with Kustomize-style patches at the ApplicationSet
+# level. The single-generator version above prioritizes showing the
+# CONCEPT (env list -> generated Applications) clearly; see ArgoCD's
+# ApplicationSet docs on the `merge` generator for the exact production
+# pattern to achieve genuinely different syncPolicy per environment tier.
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl get applications -n argocd` shows only some environments:
+#    -> ApplicationSet controller logs (`kubectl logs -n argocd
+#       deploy/argocd-applicationset-controller`) — a templating error in
+#       ONE generator element (e.g. a typo'd `path`) can silently fail
+#       that single Application's generation without affecting the others.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: ApplicationSet vs. hand-writing N Application objects — what's the
+#    actual operational win?
+# A: Beyond just "less YAML," ApplicationSet keeps the environment list
+#    itself declarative and reviewable as a single diff (adding a new
+#    environment is a one-line change here, visible in a single PR),
+#    versus N separate files that could drift from each other in subtle
+#    ways (someone updates the retry policy in prod's Application but
+#    forgets stage's copy) since there's no single source enforcing they
+#    stay structurally identical except for their intentional per-env
+#    parameters.
+# =============================================================================

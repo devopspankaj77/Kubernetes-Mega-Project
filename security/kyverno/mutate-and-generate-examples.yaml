@@ -1,0 +1,103 @@
+# =============================================================================
+# FILE: security/kyverno/mutate-and-generate-examples.yaml
+# PURPOSE: Kyverno does three things: validate (block/audit, see the other
+#          two files), mutate (rewrite a resource before it's persisted),
+#          and generate (auto-create a companion resource). This file shows
+#          one of each of the latter two, since validate-only coverage
+#          would undersell what Kyverno actually offers relative to plain
+#          OPA/admission webhooks.
+# =============================================================================
+
+# --- MUTATE: auto-inject standard labels on every Pod, so a team can't
+# forget app.kubernetes.io/part-of and platform ownership tracking stays
+# consistent even for a manifest an engineer wrote by hand without
+# copy-pasting from an existing one. ---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: mutate-add-standard-labels
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  rules:
+    - name: add-part-of-label
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["webapp-prod"]
+      mutate:
+        patchStrategicMerge:
+          metadata:
+            labels:
+              app.kubernetes.io/part-of: webapp-platform
+              # +(...) syntax = "add only if the key doesn't already
+              # exist" — never overwrites a value a manifest deliberately
+              # set.
+              +(platform.company.io/injected-by): kyverno
+---
+# --- GENERATE: whenever a NEW namespace is created matching our naming
+# convention, automatically create its default-deny NetworkPolicy — so a
+# new environment/team namespace is secure BY DEFAULT from the moment it
+# exists, instead of depending on every team remembering to copy
+# kubernetes/base/networkpolicy/default-deny-all.yaml themselves. ---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: generate-default-deny-networkpolicy
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  rules:
+    - name: generate-netpol-for-new-namespace
+      match:
+        any:
+          - resources:
+              kinds: ["Namespace"]
+              selector:
+                matchLabels:
+                  app.kubernetes.io/part-of: webapp-platform
+      generate:
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        name: default-deny-all
+        namespace: "{{ request.object.metadata.name }}"
+        # synchronize: true keeps the generated NetworkPolicy in lockstep
+        # with this policy definition — if someone deletes the generated
+        # NetworkPolicy directly, Kyverno recreates it. Prevents "someone
+        # deleted the safety net and nobody noticed."
+        synchronize: true
+        data:
+          spec:
+            podSelector: {}
+            policyTypes: ["Ingress", "Egress"]
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Generated NetworkPolicy doesn't appear in a new namespace:
+#    -> Confirm the new Namespace object actually carries the
+#       `app.kubernetes.io/part-of: webapp-platform` label this policy's
+#       match.selector requires — generate rules only fire on resources
+#       matching their `match` block, same as validate rules.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: What's the risk of a `mutate` policy compared to `validate`?
+# A: `validate` either allows or blocks a resource as authored — the
+#    person applying it sees exactly what will be persisted. `mutate`
+#    silently changes the resource before it's stored, which can surprise
+#    someone debugging "why does my Pod have a label/field I never set" —
+#    mutate policies should be used sparingly, for genuinely
+#    non-controversial additions (standard labels, default annotations),
+#    never for anything security-critical that should instead be a hard
+#    validate/block so authors are forced to fix their own manifest.
+#
+# Q: Why `synchronize: true` on the generate rule?
+# A: Without it, Kyverno generates the resource once at namespace creation
+#    but does NOT reconcile it afterward — if someone later deletes or
+#    modifies the generated NetworkPolicy, it stays deleted/modified.
+#    `synchronize: true` makes Kyverno continuously enforce the generated
+#    resource's state, functioning like a lightweight, policy-defined
+#    controller loop rather than a one-shot template.
+# =============================================================================

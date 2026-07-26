@@ -1,0 +1,55 @@
+# =============================================================================
+# FILE: helm/webapp-platform/values-dev.yaml
+# PURPOSE: Dev overrides — MIRRORS kubernetes/overlays/dev/kustomization
+#          .yaml's deltas exactly (same replica counts, same resource
+#          sizing, same mutable-tag philosophy), so both deployment
+#          mechanisms in this repo produce equivalent dev environments.
+# USAGE: helm install webapp-dev . -f values.yaml -f values-dev.yaml -n webapp-dev --create-namespace
+# =============================================================================
+global:
+  namespace: webapp-dev
+
+frontend:
+  replicaCount: 1
+  image:
+    tag: dev
+  resources:
+    requests: { cpu: 25m, memory: 32Mi }
+    limits: { cpu: 100m, memory: 128Mi }
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 2
+  podDisruptionBudget:
+    minAvailable: 0
+  runtimeConfig:
+    environment: dev
+
+backend:
+  replicaCount: 1
+  image:
+    tag: dev
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 3
+  podDisruptionBudget:
+    minAvailable: 0
+
+mysql:
+  image:
+    tag: dev
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+  persistence:
+    size: 5Gi
+
+ingress:
+  host: dev.webapp.example.com
+  clusterIssuer: letsencrypt-staging
+
+# Prod-shaped platform still applies (PSS restricted, NetworkPolicy,
+# probes, non-root) — only scale/cost differs, same philosophy as the
+# Kustomize dev overlay's own header comment.

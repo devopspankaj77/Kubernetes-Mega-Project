@@ -1,0 +1,70 @@
+# =============================================================================
+# FILE: security/falco/falco-values.yaml
+# PURPOSE: Helm values for the Falco chart — wires in
+#          webapp-custom-rules.yaml as an additional rules file (Falco's
+#          large default ruleset stays fully active alongside it) and
+#          configures falcosidekick to forward alerts to Slack, mirroring
+#          the same routing discipline as
+#          monitoring/alertmanager/alertmanager-config.yaml.
+# =============================================================================
+driver:
+  # eBPF is the modern, preferred method (no kernel module compilation/
+  # signing needed, works on locked-down/managed node images like EKS
+  # Bottlerocket or GKE COS where loading a kernel module isn't possible).
+  kind: ebpf
+
+# Merge our custom rules ConfigMap (webapp-custom-rules.yaml) alongside
+# Falco's shipped default rules — customRules does NOT replace the
+# defaults, it's additive.
+customRules:
+  webapp_rules.yaml: |-
+    # Populated from security/falco/webapp-custom-rules.yaml's ConfigMap
+    # data at deploy time via `helm install -f falco-values.yaml
+    # --set-file customRules."webapp_rules\.yaml"=security/falco/webapp-custom-rules.yaml`
+    # (kept as a separate ConfigMap file in this repo rather than inlined
+    # here twice, to avoid drift between two copies of the same rules).
+
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+falcosidekick:
+  enabled: true
+  config:
+    slack:
+      webhookurl: ""    # inject via --set falcosidekick.config.slack.webhookurl=$SLACK_WEBHOOK at install time, never commit a real value
+      channel: "#webapp-security-alerts"
+      minimumpriority: "warning"
+    # Only forward CRITICAL+ to PagerDuty — same severity-based routing
+    # philosophy as Alertmanager, so on-call isn't paged for every
+    # WARNING-level Falco detection.
+    pagerduty:
+      apikey: ""        # inject via --set at install time
+      minimumpriority: "critical"
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `helm install` succeeds but Falco pods CrashLoopBackOff on eBPF load:
+#    -> Some managed node images restrict eBPF program loading further
+#       than expected, or the node's kernel version is older than Falco's
+#       eBPF probe supports — check `kubectl logs -n falco -l app=falco`
+#       for the specific eBPF error, and consult Falco's compatibility
+#       matrix for your exact node OS/kernel before assuming misconfiguration.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why eBPF instead of Falco's kernel-module driver?
+# A: The kernel module must be compiled/signed for the EXACT running
+#    kernel version, which breaks on managed/immutable node images
+#    (Bottlerocket, GKE COS) that don't allow arbitrary module loading, and
+#    complicates node upgrades (module needs rebuilding per kernel
+#    version). eBPF programs are verified and loaded by the kernel's
+#    built-in eBPF verifier without needing a matching compiled module,
+#    making it the more portable, lower-maintenance default for modern
+#    managed Kubernetes.
+# =============================================================================

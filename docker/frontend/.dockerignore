@@ -1,0 +1,17 @@
+# Keep the build context small and prevent secrets/dev artifacts from ever
+# reaching the Docker daemon (and therefore never end up in an image layer).
+node_modules
+build
+dist
+coverage
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+npm-debug.log*
+.vscode
+.idea
+*.md
+Dockerfile
+.dockerignore

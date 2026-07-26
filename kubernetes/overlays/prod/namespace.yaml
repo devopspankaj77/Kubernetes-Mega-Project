@@ -1,0 +1,38 @@
+# =============================================================================
+# FILE: kubernetes/overlays/prod/namespace.yaml
+# PURPOSE: See kubernetes/overlays/dev/namespace.yaml's header for the
+#          standalone-copy rationale. This is intentionally IDENTICAL to
+#          Namespace/namespace.yaml + Namespace/resourcequota.yaml's
+#          values — prod is the one environment where "the overlay" and
+#          "the canonical platform-team definition" should never drift.
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+    environment: prod
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    platform.company.io/owner: "platform-engineering-team"
+    platform.company.io/cost-center: "CC-1234"
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: webapp-quota
+  namespace: webapp-prod
+spec:
+  hard:
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.cpu: "16"
+    limits.memory: 32Gi
+    pods: "50"
+    services.loadbalancers: "2"
+    persistentvolumeclaims: "10"
+    requests.storage: 200Gi

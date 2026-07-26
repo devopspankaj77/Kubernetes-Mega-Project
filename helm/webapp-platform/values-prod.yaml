@@ -1,0 +1,30 @@
+# =============================================================================
+# FILE: helm/webapp-platform/values-prod.yaml
+# PURPOSE: Prod overrides. Deliberately THIN — same reasoning as
+#          kubernetes/overlays/prod/kustomization.yaml being the thinnest
+#          Kustomize overlay: values.yaml's defaults ALREADY are prod
+#          shape. This file only turns on the things that are unsafe to
+#          enable everywhere by default (ServiceMonitor requires the
+#          monitoring stack to exist first) and confirms the namespace.
+# USAGE: helm install webapp-prod . -f values.yaml -f values-prod.yaml -n webapp-prod --create-namespace
+# =============================================================================
+global:
+  namespace: webapp-prod
+
+serviceMonitor:
+  # Safe to default to true here specifically because a real prod rollout
+  # is assumed to have already run the monitoring/ install steps first
+  # (see monitoring/README.md's install order) — unlike values.yaml's
+  # cluster-agnostic default of false.
+  enabled: true
+
+# mysql.auth.existingSecret still points at "mysql-secret" by default
+# (values.yaml) — for a REAL prod install, point this at whatever name
+# your External Secrets Operator's ExternalSecret creates instead (see
+# kubernetes/base/secret/external-secrets/external-secrets.yaml), e.g.:
+#   helm install webapp-prod . -f values.yaml -f values-prod.yaml \
+#     --set mysql.auth.existingSecret=mysql-secret \
+#     -n webapp-prod
+# (the ExternalSecret is configured to create a Secret with that same
+# name, so no override is actually needed if you follow that file's
+# defaults — called out explicitly so it's never accidentally assumed.)

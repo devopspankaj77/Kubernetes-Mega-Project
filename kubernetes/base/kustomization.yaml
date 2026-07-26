@@ -1,0 +1,66 @@
+# =============================================================================
+# FILE: kubernetes/base/kustomization.yaml
+# PURPOSE: The single entry point for `kubectl apply -k kubernetes/base` (or,
+#          per-environment, `kubectl apply -k kubernetes/overlays/<env>`,
+#          which itself references this base). Kustomize resolves resource
+#          dependencies automatically at the API level (it doesn't need
+#          this list in strict apply order — the API server will happily
+#          accept a Deployment referencing a ConfigMap that arrives in the
+#          same `apply -k` transaction), but the list below is still
+#          written in logical dependency order for human readability.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: webapp-prod    # every resource below is stamped into this namespace, overridden per-overlay
+
+# NOTE: Namespace/*.yaml (namespace.yaml, resourcequota.yaml, limitrange.yaml,
+# priorityclass.yaml) is DELIBERATELY NOT listed here. Kustomize refuses by
+# default to load resources from outside its own directory tree (a real
+# security restriction we hit and confirmed with `kustomize build` — see
+# Namespace/README.md), and more importantly: namespace/quota/priority-class
+# creation is a cluster-governance action typically owned by a platform/SRE
+# pipeline with different RBAC than the app-team pipeline that applies THIS
+# kustomization. Apply Namespace/ first, separately, per its own README:
+#   kubectl apply -f Namespace/namespace.yaml
+#   kubectl apply -f Namespace/resourcequota.yaml
+#   kubectl apply -f Namespace/limitrange.yaml
+#   kubectl apply -f Namespace/priorityclass.yaml
+# THEN apply this kustomization.
+resources:
+  - configmap
+  - secret
+  - storage
+  - deployment
+  - service
+  - ingress
+  - autoscaling
+  - pdb
+  - rbac
+  - networkpolicy
+  # servicemonitor is DELIBERATELY NOT included here: it requires the
+  # Prometheus Operator CRDs (ServiceMonitor/PodMonitor) to already exist
+  # in-cluster, or `kubectl apply -k .` fails outright with "no matches
+  # for kind ServiceMonitor" on any cluster that doesn't have
+  # kube-prometheus-stack installed yet (e.g. a fresh Minikube). It's
+  # applied as its own step, after monitoring/ is installed:
+  #   kubectl apply -k kubernetes/base/servicemonitor/
+  # See monitoring/README.md (Phase 6) and servicemonitor/README.md.
+
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/part-of: webapp-platform
+      app.kubernetes.io/managed-by: kustomize
+
+images:
+  # Overlays patch these digests/tags per environment/release — this is
+  # THE mechanism that makes "build once, promote the same image through
+  # dev->qa->uat->stage->prod" enforceable via Kustomize rather than
+  # convention alone.
+  - name: your-registry.example.com/frontend
+    newTag: 1.4.2
+  - name: your-registry.example.com/backend
+    newTag: 1.4.2
+  - name: your-registry.example.com/mysql-app
+    newTag: 1.4.2

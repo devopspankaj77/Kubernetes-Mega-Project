@@ -1,0 +1,66 @@
+# =============================================================================
+# FILE: kubernetes/base/networkpolicy/default-deny-all.yaml
+# PURPOSE: Zero-trust baseline. An EMPTY podSelector matches ALL pods in the
+#          namespace; empty ingress/egress lists mean "allow nothing." Every
+#          other NetworkPolicy in this folder then explicitly PUNCHES HOLES
+#          in this default-deny for exactly the traffic each tier legitimately
+#          needs — allow-lists, not block-lists, which is the only network
+#          policy model that doesn't silently regress when a new pod type
+#          is added later without anyone remembering to write a rule for it.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  podSelector: {}          # matches every pod in webapp-prod
+  policyTypes:
+    - Ingress
+    - Egress
+  # No `ingress:` or `egress:` rules listed = deny everything not
+  # explicitly allowed by another NetworkPolicy also selecting the pod.
+  # NetworkPolicies are ADDITIVE: if any policy allows a specific
+  # connection, it's allowed, regardless of this deny-all also existing.
+
+# =============================================================================
+# PREREQUISITE
+# -----------------------------------------------------------------------------
+# NetworkPolicy is a Kubernetes API object but does NOTHING without a CNI
+# plugin that actually ENFORCES it (Calico, Cilium, AWS VPC CNI w/
+# NetworkPolicy support, Azure CNI w/ Calico, GKE's Dataplane V2). Applying
+# this on a CNI that ignores NetworkPolicy (e.g. plain Flannel) is a
+# silent no-op — verify enforcement, don't assume it.
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Applied this and EVERYTHING breaks immediately (DNS resolution fails,
+#    all pod-to-pod traffic dead):
+#    -> Expected if this is the ONLY NetworkPolicy applied. This file must
+#       be deployed TOGETHER with every allow-* policy in this same folder
+#       in one apply, never alone — apply the whole networkpolicy/ folder
+#       as a unit via `kubectl apply -k .`, not this file individually.
+#
+# 2. DNS lookups fail even with the allow-* policies applied:
+#    -> Almost every allow-*.yaml in this folder includes an explicit
+#       "Allow DNS" egress rule to kube-system's DNS pods on port 53 — this
+#       is the single most common NetworkPolicy gotcha. Default-deny
+#       blocks DNS too unless you explicitly allow it, and a pod that
+#       can't resolve DNS looks like a totally unrelated networking
+#       failure (timeouts, not "connection refused") which is confusing to
+#       debug the first time.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why deploy a default-deny policy at all instead of only writing
+#    targeted allow rules?
+# A: Without a default-deny baseline, NetworkPolicy is opt-in per pod —
+#    any pod NOT matched by any policy has unrestricted network access by
+#    Kubernetes' default (fully open) networking model. A default-deny +
+#    explicit-allow structure means a newly added pod/service is
+#    UNREACHABLE until someone deliberately writes a rule for it — fail
+#    closed instead of fail open, which is the entire point of a zero-trust
+#    network model.
+# =============================================================================

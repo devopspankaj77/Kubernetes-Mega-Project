@@ -1,0 +1,130 @@
+# =============================================================================
+# FILE: helm/webapp-platform/values.yaml
+# PURPOSE: Default values — deliberately mirror kubernetes/base's settings
+#          exactly (same replica counts, same resource sizing, same probe
+#          timings) so `helm install` with NO -f override produces the
+#          production-shaped deployment, same philosophy as
+#          kubernetes/overlays/prod being the thinnest overlay. Per-
+#          environment value files (values-dev.yaml, values-qa.yaml, etc.)
+#          only override what actually differs, exactly mirroring what
+#          each Kustomize overlay patches.
+# =============================================================================
+
+global:
+  namespace: webapp-prod
+  imageRegistry: your-registry.example.com
+  imagePullSecrets:
+    - name: registry-credentials
+
+  # Common labels applied to every resource this chart renders — the Helm
+  # equivalent of Kustomize's `labels:` transformer used throughout
+  # kubernetes/overlays/*/kustomization.yaml.
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+
+frontend:
+  enabled: true
+  replicaCount: 3
+  image:
+    repository: frontend
+    tag: "1.4.2"
+    pullPolicy: IfNotPresent
+  service:
+    port: 8080
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+  podDisruptionBudget:
+    minAvailable: 2
+  probes:
+    startup: { path: /healthz, failureThreshold: 12, periodSeconds: 5 }
+    liveness: { path: /healthz, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3 }
+    readiness: { path: /healthz, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3 }
+  runtimeConfig:
+    apiBaseUrl: /api
+    environment: prod
+    featureFlags:
+      showBetaBanner: false
+
+backend:
+  enabled: true
+  replicaCount: 3
+  image:
+    repository: backend
+    tag: "1.4.2"
+    pullPolicy: IfNotPresent
+  service:
+    port: 3000
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 15
+    targetCPUUtilizationPercentage: 65
+    targetMemoryUtilizationPercentage: 75
+  podDisruptionBudget:
+    minAvailable: 2
+  probes:
+    startup: { path: /healthz, failureThreshold: 12, periodSeconds: 5 }
+    liveness: { path: /healthz, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3 }
+    readiness: { path: /readyz, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3 }
+  env:
+    NODE_ENV: production
+    LOG_LEVEL: info
+    FEATURE_NEW_WIDGETS_API: "true"
+
+mysql:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: mysql-app
+    tag: "1.4.2"
+    pullPolicy: IfNotPresent
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { cpu: "2", memory: 2Gi }
+  persistence:
+    storageClassName: webapp-fast-ssd
+    size: 50Gi
+  database:
+    name: appdb
+  # Real values injected via --set or a Secret reference at install time —
+  # see helm/README.md's "Secrets and Helm" section for why nothing
+  # sensitive lives here even as a placeholder default.
+  auth:
+    existingSecret: "mysql-secret"
+  exporter:
+    enabled: true
+    image: prom/mysqld-exporter:v0.15.1
+
+ingress:
+  enabled: true
+  className: nginx
+  host: webapp.example.com
+  clusterIssuer: letsencrypt-prod
+  tlsSecretName: webapp-tls-cert
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: ingress-nginx
+
+serviceMonitor:
+  # Off by default — requires the Prometheus Operator CRDs to already
+  # exist in-cluster (same hard dependency documented in kubernetes/base/
+  # kustomization.yaml and kubernetes/overlays/prod/kustomization.yaml).
+  # Turn on with --set serviceMonitor.enabled=true once the monitoring
+  # stack (monitoring/) is installed.
+  enabled: false
+  labels:
+    release: kube-prometheus-stack
+
+podSecurityStandard: restricted
+
+priorityClassName: webapp-critical

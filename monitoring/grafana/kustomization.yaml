@@ -1,0 +1,39 @@
+# =============================================================================
+# FILE: monitoring/grafana/kustomization.yaml
+# PURPOSE: Generates the dashboard ConfigMap DIRECTLY from
+#          webapp-dashboard.json's real content via configMapGenerator —
+#          no hand-maintained YAML copy of the JSON to drift out of sync,
+#          and the generated ConfigMap gets a content-hash suffix
+#          automatically, so a dashboard edit produces a NEW ConfigMap name
+#          and correctly triggers Grafana's sidecar to notice the change,
+#          the same content-hash rollout pattern discussed in
+#          kubernetes/base/configmap/README.md.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: webapp-prod
+
+configMapGenerator:
+  - name: webapp-grafana-dashboard
+    files:
+      - webapp-dashboard.json
+    options:
+      labels:
+        app.kubernetes.io/part-of: webapp-platform
+        grafana_dashboard: "1"    # the label Grafana's sidecar watches for
+
+generatorOptions:
+  disableNameSuffixHash: false    # keep the hash suffix — see PURPOSE above
+
+# =============================================================================
+# APPLY
+# -----------------------------------------------------------------------------
+#   kubectl apply -k monitoring/grafana/
+#
+# VERIFY THE GENERATED OUTPUT BEFORE TRUSTING IT
+# -----------------------------------------------------------------------------
+#   kustomize build monitoring/grafana/ | less
+#   # confirm: (1) the ConfigMap name has a hash suffix, (2) data.
+#   # "webapp-dashboard.json" contains the FULL real dashboard JSON, not a
+#   # placeholder, (3) both labels are present.
+# =============================================================================

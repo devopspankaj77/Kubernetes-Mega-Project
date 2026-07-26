@@ -1,0 +1,96 @@
+# =============================================================================
+# FILE: security/kyverno/require-resources-and-probes.yaml
+# PURPOSE: LimitRange (Namespace/limitrange.yaml) provides DEFAULTS when a
+#          manifest omits resources — but doesn't REQUIRE authors to think
+#          about probes at all, and doesn't stop someone from explicitly
+#          setting an absurdly high limit that's still within LimitRange's
+#          max bound. This policy requires every container to explicitly
+#          declare requests/limits AND a livenessProbe — catches the "copy-
+#          pasted an old manifest and forgot to update it" class of bug at
+#          admission time instead of in a 3am incident.
+# =============================================================================
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resources-and-probes
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  validationFailureAction: Audit    # start in Audit — see rollout guidance in require-trusted-registry.yaml
+  background: true
+  rules:
+    - name: require-resource-requests-limits
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["webapp-prod"]
+      validate:
+        message: "Every container must explicitly set resources.requests and resources.limits for both cpu and memory."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    cpu: "?*"
+                    memory: "?*"
+                  limits:
+                    cpu: "?*"
+                    memory: "?*"
+
+    - name: require-liveness-probe
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["webapp-prod"]
+      exclude:
+        # Init containers and short-lived Job pods legitimately have no
+        # liveness probe (they're expected to run-to-completion, not stay
+        # alive indefinitely) — scope this rule to long-running Deployment/
+        # StatefulSet pods only via a label convention.
+        any:
+          - resources:
+              selector:
+                matchLabels:
+                  app.kubernetes.io/component: batch
+      validate:
+        message: "Every long-running container must define a livenessProbe (httpGet, exec, or tcpSocket)."
+        anyPattern:
+          - spec:
+              containers:
+                - livenessProbe:
+                    httpGet:
+                      path: "?*"
+          - spec:
+              containers:
+                - livenessProbe:
+                    exec:
+                      command: "?*"
+          - spec:
+              containers:
+                - livenessProbe:
+                    tcpSocket:
+                      port: "?*"
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Policy shows violations for the mysqld-exporter/fluent-bit sidecar
+#    containers (no explicit livenessProbe defined on those):
+#    -> Correctly caught in Audit mode — those sidecars indeed don't
+#       define one in this repo's current manifests (they rely on default
+#       "ready once started" behavior). Before switching this rule to
+#       Enforce, either add explicit probes to those sidecars or add a
+#       narrower exclude for known, deliberately-probe-less sidecars —
+#       don't flip to Enforce with unreviewed audit findings still open.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why require probes via policy instead of just code review?
+# A: Code review is fallible and doesn't scale — a policy engine catches
+#    every single admission attempt, including ones from automation
+#    (Helm installs, Terraform, a script), not just manifests a human
+#    happened to review carefully. It converts a review CONVENTION into an
+#    enforced INVARIANT.
+# =============================================================================

@@ -1,0 +1,57 @@
+{{- if .Values.serviceMonitor.enabled }}
+# =============================================================================
+# Requires the Prometheus Operator CRDs already installed in-cluster (see
+# monitoring/README.md). Off by default (values.yaml:
+# serviceMonitor.enabled: false) so a plain `helm install` never fails
+# with "no matches for kind ServiceMonitor" on a cluster that hasn't
+# installed the observability stack yet — same hard-dependency reasoning
+# documented in kubernetes/base/kustomization.yaml.
+# =============================================================================
+{{- if .Values.backend.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: backend-servicemonitor
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- include "webapp-platform.labels" . | nindent 4 }}
+    {{- range $k, $v := .Values.serviceMonitor.labels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "webapp-platform.selectorLabels" (dict "component" "backend" "root" .) | nindent 6 }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Values.global.namespace }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+---
+{{- end }}
+{{- if and .Values.mysql.enabled .Values.mysql.exporter.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mysql-servicemonitor
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- include "webapp-platform.labels" . | nindent 4 }}
+    {{- range $k, $v := .Values.serviceMonitor.labels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "webapp-platform.selectorLabels" (dict "component" "mysql" "root" .) | nindent 6 }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Values.global.namespace }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+{{- end }}
+{{- end }}

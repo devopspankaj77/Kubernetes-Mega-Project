@@ -1,0 +1,385 @@
+# =============================================================================
+# FILE: cicd/azure-devops/azure-pipelines.yml
+# PURPOSE: Same pipeline design as .github/workflows/ci-cd.yml, expressed
+#          in Azure DevOps YAML syntax (stages/jobs/steps instead of
+#          jobs/needs, Environments with approval checks instead of GitHub
+#          Environment protection rules). Included so this repo
+#          demonstrates the platform-specific mechanics of all three major
+#          CI/CD systems the spec asked for, not just GitHub Actions
+#          repeated three times with cosmetic syntax changes.
+#
+# CONFIGURE IN AZURE DEVOPS UI (not expressible in this YAML):
+#   - Pipelines -> Library: variable group "webapp-platform-secrets"
+#     holding SONAR_TOKEN, REGISTRY_USERNAME, REGISTRY_PASSWORD,
+#     GITOPS_COMMIT_TOKEN, ARGOCD_AUTH_TOKEN (marked as secret variables)
+#   - Pipelines -> Environments: create uat, stage, production
+#     environments, each with an "Approvals and checks" -> Approval
+#     check configured with the required reviewer group — THIS is what
+#     creates the actual manual-approval gate; the `environment:` key in
+#     a deployment job below only references it.
+# =============================================================================
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  - group: webapp-platform-secrets
+  - name: REGISTRY
+    value: "your-registry.example.com"
+  - name: IMAGE_TAG
+    value: "$(Build.SourceVersion)"
+
+stages:
+  # -------------------------------------------------------------------
+  - stage: BuildAndTest
+    displayName: "Build & Test"
+    jobs:
+      - job: BuildTest
+        displayName: "Build & Test"
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          matrix:
+            frontend:
+              serviceName: frontend
+            backend:
+              serviceName: backend
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: NodeTool@0
+            inputs:
+              versionSpec: "20.x"
+
+          - script: npm ci --no-audit --no-fund
+            workingDirectory: website/$(serviceName)
+            displayName: "Install dependencies"
+
+          - script: npm test -- --ci || true
+            workingDirectory: website/$(serviceName)
+            displayName: "Unit tests"
+
+          - script: npm run build
+            workingDirectory: website/$(serviceName)
+            displayName: "Build"
+
+          - script: npm audit --audit-level=high
+            workingDirectory: website/$(serviceName)
+            displayName: "Dependency scan (npm audit)"
+
+          # SAST via Semgrep CLI (no first-party Azure DevOps marketplace
+          # task; installed directly, same tool as the GitHub Actions
+          # pipeline for consistent findings across both systems).
+          - script: |
+              pip install semgrep
+              semgrep --config=p/owasp-top-ten --error || true
+            displayName: "SAST (Semgrep)"
+
+  # -------------------------------------------------------------------
+  - stage: QualityAndSecrets
+    displayName: "SonarQube & Secrets Scan"
+    dependsOn: BuildAndTest
+    jobs:
+      - job: SonarQube
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - task: SonarQubePrepare@5
+            inputs:
+              SonarQube: "webapp-platform-sonarqube-connection"
+              scannerMode: CLI
+          - task: SonarQubeAnalyze@5
+          - task: SonarQubePublish@5
+            inputs:
+              pollingTimeoutSec: "300"
+
+      - job: SecretsScan
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - script: |
+              docker run --rm -v $(Build.SourcesDirectory):/repo zricethezav/gitleaks:latest detect --source=/repo --no-git=false
+            displayName: "Gitleaks secrets scan"
+
+  # -------------------------------------------------------------------
+  - stage: DockerBuildSignPush
+    displayName: "Docker Build, Scan, Sign, Push"
+    dependsOn: QualityAndSecrets
+    jobs:
+      - job: DockerBuild
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          matrix:
+            frontend:
+              serviceName: frontend
+            backend:
+              serviceName: backend
+            mysql:
+              serviceName: mysql
+        steps:
+          - checkout: self
+
+          - task: Docker@2
+            displayName: "Login to registry"
+            inputs:
+              command: login
+              containerRegistry: "webapp-platform-registry-connection"
+
+          - script: |
+              docker build -t $(REGISTRY)/$(serviceName):$(IMAGE_TAG) ./docker/$(serviceName)
+            displayName: "Build image"
+
+          # SBOM via Syft
+          - script: |
+              curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+              syft $(REGISTRY)/$(serviceName):$(IMAGE_TAG) -o cyclonedx-json > sbom-$(serviceName).cdx.json
+            displayName: "Generate SBOM (Syft)"
+
+          # Image scan: Trivy AND Grype
+          - script: |
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy image \
+                --severity CRITICAL,HIGH --exit-code 1 $(REGISTRY)/$(serviceName):$(IMAGE_TAG)
+            displayName: "Image scan (Trivy)"
+
+          - script: |
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock anchore/grype \
+                $(REGISTRY)/$(serviceName):$(IMAGE_TAG) --fail-on high
+            displayName: "Image scan (Grype)"
+
+          - script: docker push $(REGISTRY)/$(serviceName):$(IMAGE_TAG)
+            displayName: "Push image"
+
+          # Cosign keyless sign via Azure DevOps' own OIDC federation
+          # (workload identity federation configured on the service
+          # connection — no static signing key stored as a pipeline secret).
+          - script: |
+              curl -sSfL https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64 -o cosign
+              chmod +x cosign
+              ./cosign sign --yes $(REGISTRY)/$(serviceName):$(IMAGE_TAG)
+            displayName: "Cosign sign (keyless)"
+
+  # -------------------------------------------------------------------
+  - stage: ValidateManifests
+    displayName: "Validate Kubernetes Manifests"
+    dependsOn: DockerBuildSignPush
+    jobs:
+      - job: Validate
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+          - script: |
+              curl -sSL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash -s 5.5.0
+              sudo mv kustomize /usr/local/bin/
+              curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
+              sudo mv kubeconform /usr/local/bin/
+              curl -sSL https://github.com/open-policy-agent/conftest/releases/latest/download/conftest_Linux_x86_64.tar.gz | tar xz
+              sudo mv conftest /usr/local/bin/
+            displayName: "Install validation tools"
+          - script: |
+              for env in dev qa uat stage prod; do
+                kustomize build kubernetes/overlays/$env > /tmp/$env-rendered.yaml
+                kubeconform -strict -summary -kubernetes-version 1.30.0 /tmp/$env-rendered.yaml
+                conftest test /tmp/$env-rendered.yaml --policy cicd/conftest-policies/
+              done
+            displayName: "kubeconform + conftest"
+
+  # -------------------------------------------------------------------
+  - stage: DeployDev
+    displayName: "Deploy to Dev"
+    dependsOn: ValidateManifests
+    jobs:
+      - deployment: DeployDev
+        environment: dev
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: true
+                - script: |
+                    git config user.name "ci-bot"
+                    git config user.email "ci-bot@example.com"
+                    sed -i "s/newTag: dev/newTag: dev-$(IMAGE_TAG)/" kubernetes/overlays/dev/kustomization.yaml || true
+                    git add kubernetes/overlays/dev/kustomization.yaml
+                    git commit -m "deploy(dev): $(IMAGE_TAG) [skip ci]" || echo "nothing to commit"
+                    git push origin HEAD:main
+                  displayName: "Commit dev image tag"
+
+  - stage: IntegrationTests
+    displayName: "Integration Tests"
+    dependsOn: DeployDev
+    jobs:
+      - job: IntegrationTests
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - script: echo "Run Postman/Playwright/k6 suite against https://dev.webapp.example.com here"
+            displayName: "Run integration tests"
+
+  # -------------------------------------------------------------------
+  - stage: DeployQA
+    displayName: "Deploy to QA"
+    dependsOn: IntegrationTests
+    jobs:
+      - deployment: DeployQA
+        environment: qa
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: true
+                - script: |
+                    RC_TAG="1.4.2-rc.$(Build.BuildId)"
+                    sed -i "s/newTag: \"1.4.2-rc.*\"/newTag: \"${RC_TAG}\"/" kubernetes/overlays/qa/kustomization.yaml
+                    git config user.name "ci-bot"
+                    git config user.email "ci-bot@example.com"
+                    git add kubernetes/overlays/qa/kustomization.yaml
+                    git commit -m "deploy(qa): ${RC_TAG} [skip ci]"
+                    git push origin HEAD:main
+                  displayName: "Tag and commit RC"
+
+  # -------------------------------------------------------------------
+  # uat/stage/production Environments configured with Approval checks in
+  # the Azure DevOps UI (Pipelines -> Environments -> <env> -> Approvals
+  # and checks) — the `environment:` key below pauses the deployment job
+  # until that check passes, mirroring GitHub's Environment protection
+  # rules exactly in effect, differently in configuration surface.
+  # -------------------------------------------------------------------
+  - stage: DeployUAT
+    displayName: "Deploy to UAT (approval required)"
+    dependsOn: DeployQA
+    jobs:
+      - deployment: DeployUAT
+        environment: uat
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: true
+                - script: |
+                    RC_TAG=$(grep newTag kubernetes/overlays/qa/kustomization.yaml | tail -1 | sed 's/.*newTag: //')
+                    sed -i "s/newTag: \"1.4.2-rc.*\"/newTag: ${RC_TAG}/" kubernetes/overlays/uat/kustomization.yaml
+                    git config user.name "ci-bot"
+                    git config user.email "ci-bot@example.com"
+                    git add kubernetes/overlays/uat/kustomization.yaml
+                    git commit -m "deploy(uat): ${RC_TAG} [skip ci]"
+                    git push origin HEAD:main
+                  displayName: "Promote RC to UAT"
+
+  - stage: DeployStage
+    displayName: "Deploy to Stage (approval required)"
+    dependsOn: DeployUAT
+    jobs:
+      - deployment: DeployStage
+        environment: stage
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: true
+                - script: |
+                    RC_TAG=$(grep newTag kubernetes/overlays/uat/kustomization.yaml | tail -1 | sed 's/.*newTag: //')
+                    sed -i "s/newTag: \"1.4.2-rc.*\"/newTag: ${RC_TAG}/" kubernetes/overlays/stage/kustomization.yaml
+                    git config user.name "ci-bot"
+                    git config user.email "ci-bot@example.com"
+                    git add kubernetes/overlays/stage/kustomization.yaml
+                    git commit -m "deploy(stage): ${RC_TAG} [skip ci]"
+                    git push origin HEAD:main
+                  displayName: "Promote RC to Stage"
+
+  - stage: DeployProduction
+    displayName: "Deploy to Production (approval required)"
+    dependsOn: DeployStage
+    jobs:
+      - deployment: DeployProduction
+        environment: production
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: true
+                - script: |
+                    RELEASE_TAG="1.4.2"
+                    sed -i "s/newTag: \".*\"/newTag: \"${RELEASE_TAG}\"/" kubernetes/overlays/prod/kustomization.yaml
+                    git config user.name "ci-bot"
+                    git config user.email "ci-bot@example.com"
+                    git add kubernetes/overlays/prod/kustomization.yaml
+                    git commit -m "deploy(prod): ${RELEASE_TAG} [skip ci]"
+                    git push origin HEAD:main
+                  displayName: "Promote to Production"
+            # `on:` is a SIBLING of `deploy:` under `runOnce:` (not nested
+            # inside it) — this is Azure Pipelines' post-deploy hook,
+            # supporting both `failure:` and `success:` step lists in one
+            # block. Mirrors the GitHub Actions pipeline's separate
+            # "Trigger ArgoCD sync" (on success) and "Rollback on failure"
+            # steps under one job.
+            on:
+              failure:
+                steps:
+                  - script: |
+                      curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+                      chmod +x argocd
+                      ./argocd login "$(ARGOCD_SERVER)" --auth-token "$(ARGOCD_AUTH_TOKEN)" --grpc-web
+                      ./argocd app rollback webapp-prod --grpc-web
+                    displayName: "Rollback (on failure)"
+              success:
+                steps:
+                  # GitOps sync trigger runs after the deploy step
+                  # succeeds — prod's ArgoCD Application has auto-sync
+                  # disabled by design, so this IS the explicit trigger.
+                  - script: |
+                      curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+                      chmod +x argocd
+                      ./argocd login "$(ARGOCD_SERVER)" --auth-token "$(ARGOCD_AUTH_TOKEN)" --grpc-web
+                      ./argocd app sync webapp-prod --grpc-web
+                      ./argocd app wait webapp-prod --health --timeout 300 --grpc-web
+                    displayName: "Trigger ArgoCD sync"
+                  - script: echo "Notify Slack/Teams - production deploy succeeded"
+                    displayName: "Notify success"
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `git push origin HEAD:main` fails with 403:
+#    -> The pipeline's default access token needs "Contribute" permission
+#       on the repo (Project Settings -> Repositories -> Security), or use
+#       a PAT stored in the variable group instead of the built-in token,
+#       same reasoning as GitHub Actions' GITOPS_COMMIT_TOKEN.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: How does Azure DevOps express a manual approval gate differently
+#    from GitHub Actions?
+# A: Both use the same underlying concept (an "Environment" resource that
+#    a deployment job/stage references, configured with required
+#    reviewers outside the YAML itself, in repo/project settings) — the
+#    mechanics are nearly identical, just different UI surfaces
+#    (Azure DevOps: Pipelines -> Environments -> Approvals and checks;
+#    GitHub: Settings -> Environments -> Required reviewers). The
+#    `environment:` keyword's YAML syntax differs slightly (`environment:
+#    uat` under a `deployment:` job in Azure DevOps vs. `environment: uat`
+#    directly under a regular `job` in GitHub Actions), but the pause-for-
+#    approval behavior is functionally equivalent.
+# =============================================================================

@@ -1,0 +1,12 @@
+{{- if .Values.frontend.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-config
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    {{- include "webapp-platform.labels" . | nindent 4 }}
+data:
+  runtime-config.json: |
+    {{- .Values.frontend.runtimeConfig | toJson | nindent 4 }}
+{{- end }}

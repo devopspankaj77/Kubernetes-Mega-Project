@@ -1,0 +1,71 @@
+# =============================================================================
+# FILE: kubernetes/base/configmap/backend-configmap.yaml
+# PURPOSE: Non-secret configuration for the backend API, injected as
+#          environment variables. ConfigMaps are for values that are safe to
+#          see in `kubectl get configmap -o yaml` or a git diff — anything
+#          an attacker reading this wouldn't gain from (hostnames, ports,
+#          feature flags, log levels). Credentials belong in Secret, not
+#          here — see kubernetes/base/secret/.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: webapp-platform
+    app.kubernetes.io/component: config
+data:
+  # --- Database connection (non-secret parts only) ---
+  DB_HOST: "mysql.webapp-prod.svc.cluster.local"
+  DB_PORT: "3306"
+  DB_NAME: "appdb"
+
+  # --- App behavior ---
+  NODE_ENV: "production"
+  LOG_LEVEL: "info"
+  PORT: "3000"
+
+  # --- Feature flags — lets ops toggle behavior without a rebuild/redeploy,
+  # just a rollout restart (kubectl rollout restart deployment/backend) ---
+  FEATURE_NEW_WIDGETS_API: "true"
+
+# =============================================================================
+# HOW THIS IS CONSUMED
+# -----------------------------------------------------------------------------
+# Referenced from kubernetes/base/deployment/backend-deployment.yaml via
+# `envFrom: - configMapRef: { name: backend-config }`, which injects every
+# key as an environment variable — cheaper to maintain than listing each
+# key individually under `env:`, at the cost of the container getting ALL
+# keys even ones it may not use (acceptable trade-off for a ConfigMap you
+# control; would NOT do this for a Secret shared by multiple apps).
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Backend pod has stale config after `kubectl edit configmap`:
+#    -> ConfigMaps consumed via envFrom/env are NOT hot-reloaded into a
+#       running container's environment variables (unlike volume-mounted
+#       ConfigMaps, which DO update the file on disk, just not any process
+#       that already read it at startup). You must
+#       `kubectl rollout restart deployment/backend` to pick up changes.
+#
+# 2. `kubectl apply` succeeds but pod still shows old value:
+#    -> Check you're editing the ConfigMap in the correct namespace/overlay;
+#       Kustomize overlays (kubernetes/overlays/*) may have their own
+#       configMapGenerator patches that override base values.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why don't ConfigMap changes automatically propagate to running pods?
+# A: Environment variables are set once at container start by the kubelet/
+#    container runtime from the ConfigMap's state AT THAT MOMENT — there's
+#    no live watch on env vars. Volume-mounted ConfigMaps DO get live-synced
+#    to the file on disk (via kubelet's periodic sync, ~1 min), but the
+#    running process still needs to itself re-read the file to notice — Node
+#    won't unless code re-reads it. This is why production Deployments
+#    often use Kustomize's configMapGenerator with a content-hash suffix
+#    (e.g. backend-config-a1b2c3) — a config CONTENT change produces a NEW
+#    ConfigMap name, which changes the Deployment pod template, which
+#    triggers a real rolling restart automatically.
+# =============================================================================

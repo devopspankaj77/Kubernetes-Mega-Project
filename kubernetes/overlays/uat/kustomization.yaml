@@ -1,0 +1,140 @@
+# =============================================================================
+# FILE: kubernetes/overlays/uat/kustomization.yaml
+# PURPOSE: User Acceptance Testing — often reviewed by actual business
+#          stakeholders/customers, not just engineers. Two things follow
+#          from that: (1) TLS should be REAL/browser-trusted (production
+#          cert-manager issuer, not staging), since external stakeholders
+#          shouldn't need to click through a cert warning; (2) scale/data
+#          should closely resemble prod so sign-off is meaningful, without
+#          literally being prod-cost.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: webapp-uat
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+labels:
+  - pairs:
+      environment: uat
+    includeSelectors: false
+
+images:
+  - name: your-registry.example.com/frontend
+    newTag: 1.4.2-rc.3
+  - name: your-registry.example.com/backend
+    newTag: 1.4.2-rc.3
+  - name: your-registry.example.com/mysql-app
+    newTag: 1.4.2-rc.3
+
+replicas:
+  - name: frontend
+    count: 2
+  - name: backend
+    count: 2
+
+patches:
+  - target:
+      kind: Deployment
+      name: backend
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 150m, memory: 256Mi }
+          limits: { cpu: 750m, memory: 512Mi }
+  - target:
+      kind: Deployment
+      name: frontend
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 75m, memory: 96Mi }
+          limits: { cpu: 300m, memory: 192Mi }
+  - target:
+      kind: StatefulSet
+      name: mysql
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 300m, memory: 768Mi }
+          limits: { cpu: "1500m", memory: 1536Mi }
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 20Gi
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: backend-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 6
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: frontend-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 5
+
+  - target:
+      kind: PodDisruptionBudget
+      name: backend-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 1
+  - target:
+      kind: PodDisruptionBudget
+      name: frontend-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 1
+
+  # Real, browser-trusted TLS for external stakeholder sign-off.
+  - target:
+      kind: Ingress
+      name: webapp-ingress
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: uat.webapp.example.com
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: uat.webapp.example.com
+
+  - target:
+      kind: ConfigMap
+      name: frontend-config
+    patch: |
+      - op: add
+        path: /data/environment
+        value: uat
+
+# =============================================================================
+# APPLY: kubectl apply -k kubernetes/overlays/uat
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why does UAT use letsencrypt-prod (inherited unchanged from base)
+#    while QA/dev use letsencrypt-staging?
+# A: UAT is frequently reviewed by non-engineers (business stakeholders,
+#    customers) who would be confused or alarmed by a browser certificate
+#    warning — a real trusted cert removes that friction. Dev/QA are
+#    engineer-only environments where a staging cert's browser warning is
+#    a non-issue, and using staging there protects the shared production
+#    Let's Encrypt rate limit from being consumed by routine dev/QA churn.
+# =============================================================================

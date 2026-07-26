@@ -1,0 +1,52 @@
+# =============================================================================
+# FILE: kubernetes/base/autoscaling/frontend-hpa.yaml
+# PURPOSE: Same pattern as backend-hpa.yaml, tuned for the frontend's much
+#          cheaper per-request cost (static file serving vs. API compute +
+#          DB round trips) — higher utilization threshold, lower max, since
+#          nginx serving static assets rarely needs aggressive scale-out.
+# =============================================================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: frontend-hpa
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: frontend
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+      selectPolicy: Min
+
+# =============================================================================
+# Troubleshooting / interview questions: identical failure modes and
+# reasoning to backend-hpa.yaml — see that file's footer. The only
+# meaningful difference worth remembering: frontend has no memory-based
+# metric because static-file-serving nginx memory usage is stable and
+# rarely the actual bottleneck; CPU (request handling) is.
+# =============================================================================

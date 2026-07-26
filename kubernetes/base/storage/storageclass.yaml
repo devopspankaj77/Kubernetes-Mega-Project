@@ -1,0 +1,87 @@
+# =============================================================================
+# FILE: kubernetes/base/storage/storageclass.yaml
+# PURPOSE: Defines HOW a PersistentVolume gets dynamically provisioned when
+#          a PVC requests this class. This example targets AWS EBS
+#          (gp3) — swap `provisioner`/`parameters` for your cloud (see
+#          notes below for AKS/GKE equivalents).
+# =============================================================================
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: webapp-fast-ssd
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+# WaitForFirstConsumer delays volume binding until a Pod that uses the PVC
+# is actually scheduled — critical in multi-AZ clusters. Immediate binding
+# can provision an EBS volume in us-east-1a while the Pod later gets
+# scheduled to us-east-1b, causing a permanent "volume node affinity
+# conflict" that LOOKS like a bug but is actually a binding-mode mistake.
+volumeBindingMode: WaitForFirstConsumer
+# Retain is deliberately chosen over Delete for a DATABASE'S storage class:
+# if someone accidentally deletes the PVC (or the whole namespace), the
+# underlying cloud disk is NOT destroyed — it becomes an orphaned,
+# recoverable volume an operator must manually clean up. Trading a bit of
+# cloud-storage cost for "the DB disk survives a fat-fingered kubectl
+# delete" is the correct default for anything holding real data.
+reclaimPolicy: Retain
+allowVolumeExpansion: true       # lets you grow the PVC later without recreating it
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  fsType: ext4
+  encrypted: "true"               # encryption at rest for the volume itself
+
+# =============================================================================
+# CLOUD-SPECIFIC EQUIVALENTS (swap provisioner/parameters, keep everything
+# else — this is why the same base manifest works across clouds via
+# overlay patches in kubernetes/overlays/*):
+# -----------------------------------------------------------------------------
+# AKS (Azure Disk CSI):
+#   provisioner: disk.csi.azure.com
+#   parameters: { skuName: Premium_LRS }
+#
+# GKE (GCE PD CSI):
+#   provisioner: pd.csi.storage.gke.io
+#   parameters: { type: pd-ssd }
+#
+# Minikube (local, no real cloud disk):
+#   provisioner: k8s.io/minikube-hostpath   (the default "standard" class
+#   already installed by minikube — see docs/deployment-guide.md, don't
+#   apply THIS file unmodified against Minikube)
+# =============================================================================
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. PVC stuck "Pending" forever:
+#    -> `kubectl describe pvc <name>` — with WaitForFirstConsumer this is
+#       NORMAL until a Pod referencing it is scheduled. If a Pod IS running
+#       and it's still Pending, check `kubectl get events` for CSI driver
+#       errors (driver not installed, IAM permissions missing for the CSI
+#       controller to call CreateVolume).
+#
+# 2. Pod stuck "ContainerCreating" with "volume node affinity conflict":
+#    -> The PV was bound to a node in AZ-a, but the Pod got scheduled to
+#       AZ-b (usually because volumeBindingMode was Immediate instead of
+#       WaitForFirstConsumer, or the StatefulSet lacks a topology-aware
+#       nodeAffinity/topologySpreadConstraint matching the storage zones).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why WaitForFirstConsumer instead of the default Immediate binding mode?
+# A: Immediate binding provisions the volume as soon as the PVC is created,
+#    before the scheduler knows or cares which node/AZ the consuming Pod
+#    will land on. In a multi-AZ cluster this routinely creates a volume in
+#    the wrong AZ relative to where the Pod is later scheduled, since EBS/
+#    Azure Disk/PD volumes are zone-local and can't attach cross-AZ.
+#    WaitForFirstConsumer defers provisioning until the Pod is scheduled,
+#    so the volume is created in the SAME zone the scheduler already chose.
+#
+# Q: Why Retain instead of Delete as the reclaim policy for a database?
+# A: Delete reclaim policy destroys the underlying cloud disk the moment
+#    the PVC object is deleted — including accidental deletions (bad
+#    `kubectl delete`, a Helm uninstall, a namespace deletion). Retain
+#    leaves the disk orphaned-but-intact, giving an operator a chance to
+#    recover data before it's gone forever. The cost tradeoff (paying for
+#    orphaned disks until manually cleaned up) is worth it for anything
+#    holding data you can't regenerate.
+# =============================================================================

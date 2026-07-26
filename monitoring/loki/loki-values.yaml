@@ -1,0 +1,95 @@
+# =============================================================================
+# FILE: monitoring/loki/loki-values.yaml
+# PURPOSE: Helm values for Grafana Loki — log aggregation, the third pillar
+#          of observability alongside metrics (Prometheus) and the tracing
+#          setup in monitoring/tracing (OpenTelemetry). Deployed in
+#          "SingleBinary" mode here — appropriate for this app's scale;
+#          see the note at the bottom for when to graduate to the
+#          distributed "simple-scalable" deployment mode.
+#
+# INSTALL:
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm install loki grafana/loki -n monitoring -f monitoring/loki/loki-values.yaml
+#   helm install promtail grafana/promtail -n monitoring -f monitoring/loki/promtail-values.yaml
+# =============================================================================
+deploymentMode: SingleBinary
+
+loki:
+  auth_enabled: false    # single-tenant; this app doesn't need Loki's multi-tenancy
+  commonConfig:
+    replication_factor: 1   # single-binary mode; see graduation note below
+  storage:
+    type: filesystem       # backed by the PVC below; swap for S3/GCS/Azure Blob at real production scale (see note)
+  schemaConfig:
+    configs:
+      - from: "2024-01-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  limits_config:
+    retention_period: 336h    # 14 days — align with compliance/log-retention requirements, adjust per real policy
+
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: true
+    storageClass: webapp-fast-ssd
+    size: 50Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    fsGroup: 10001
+
+# Disable the chart's bundled minio (only needed for S3-backed distributed
+# mode) — using local filesystem storage per storage.type above.
+minio:
+  enabled: false
+
+# =============================================================================
+# WHEN TO GRADUATE FROM SingleBinary TO "SimpleScalable" DEPLOYMENT MODE
+# -----------------------------------------------------------------------------
+# SingleBinary mode (used here) runs all of Loki's components (distributor,
+# ingester, querier, etc.) as ONE replica — simple to operate, but a single
+# point of failure and a scaling ceiling. Graduate to `deploymentMode:
+# SimpleScalable` (separate read/write/backend components, each
+# independently scalable, backed by S3/GCS instead of a single PVC) once
+# log volume genuinely outgrows what one pod can ingest/query, not before
+# — premature complexity here has a real operational cost.
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Grafana's "Explore" -> Loki shows no logs at all:
+#    -> Confirm Promtail is actually running and shipping
+#       (`kubectl get pods -n monitoring -l app.kubernetes.io/name=promtail`)
+#       and check its logs for connection errors to the Loki service.
+#
+# 2. Loki pod OOMKilled under moderate log volume:
+#    -> `limits.memory: 1Gi` may be too low for your actual log volume —
+#       high-cardinality labels (see promtail-values.yaml's warning about
+#       NOT labeling by pod name at high replica counts) are the #1 cause
+#       of Loki memory blowup, before raising the limit, check cardinality.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why Loki instead of the ELK stack (Elasticsearch/Logstash/Kibana) for
+#    Kubernetes log aggregation?
+# A: Loki deliberately does NOT index full log line content the way
+#    Elasticsearch does — it only indexes a small set of labels (namespace,
+#    pod, container) and stores log content as compressed chunks, queried
+#    at read time. This makes it dramatically cheaper to run and operate
+#    for Kubernetes-native log volumes, at the cost of full-text search
+#    performance being slower than Elasticsearch for ad-hoc, non-label
+#    queries — the right tradeoff when most real debugging starts from
+#    "show me logs for THIS pod/namespace in THIS time range," which is
+#    exactly what Loki's label model is optimized for.
+# =============================================================================

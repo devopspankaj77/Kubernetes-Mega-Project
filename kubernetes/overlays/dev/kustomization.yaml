@@ -1,0 +1,202 @@
+# =============================================================================
+# FILE: kubernetes/overlays/dev/kustomization.yaml
+# PURPOSE: Dev environment overlay. Philosophy: cheapest possible footprint
+#          that still exercises the REAL manifests (no shortcuts on
+#          security context, probes, etc. — those stay identical to base;
+#          only SCALE and a few dev-convenience settings differ). This is
+#          what "build once, configure per environment" means in practice:
+#          the base Deployment spec is never forked or duplicated, only
+#          patched.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: webapp-dev
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+# Every environment gets its own namePrefix-free but namespace-suffixed
+# identity via `namespace:` above — simpler and more standard than
+# namePrefix/nameSuffix for full-environment isolation (separate
+# namespace per env, same resource names within each).
+
+labels:
+  - pairs:
+      environment: dev
+    includeSelectors: false
+
+# --- Image tags: dev tracks a mutable, frequently-rebuilt tag so the
+# latest merged commit deploys automatically via CI (see cicd/) — the
+# immutability requirement (Kyverno's disallow-latest-tag policy) is
+# deliberately relaxed for dev only via a namespace-scoped policy
+# exception, never for qa/uat/stage/prod. ---
+images:
+  - name: your-registry.example.com/frontend
+    newTag: dev
+  - name: your-registry.example.com/backend
+    newTag: dev
+  - name: your-registry.example.com/mysql-app
+    newTag: dev
+
+replicas:
+  - name: frontend
+    count: 1
+  - name: backend
+    count: 1
+
+patches:
+  # --- Shrink resource requests so dev fits on a small/local cluster
+  # (Minikube, a shared low-capacity dev cluster) ---
+  - target:
+      kind: Deployment
+      name: backend
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 50m, memory: 128Mi }
+          limits: { cpu: 250m, memory: 256Mi }
+  - target:
+      kind: Deployment
+      name: frontend
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 25m, memory: 32Mi }
+          limits: { cpu: 100m, memory: 128Mi }
+  - target:
+      kind: StatefulSet
+      name: mysql
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 100m, memory: 256Mi }
+          limits: { cpu: 500m, memory: 512Mi }
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 5Gi
+
+  # --- Relax anti-affinity from "preferred" (already soft in base) — no
+  # change needed structurally, but explicitly DROP topologySpreadConstraints
+  # for dev since a small dev cluster may have only 1 node, and a strict
+  # constraint some CNI/schedulers treat more rigidly than intended could
+  # cause confusing Pending pods on a single-node Minikube. ---
+  - target:
+      kind: Deployment
+      name: backend
+    patch: |
+      - op: remove
+        path: /spec/template/spec/topologySpreadConstraints
+  - target:
+      kind: Deployment
+      name: frontend
+    patch: |
+      - op: remove
+        path: /spec/template/spec/topologySpreadConstraints
+
+  # --- Disable HPA minimums that don't make sense at dev scale (keep the
+  # object, just lower the floor/ceiling so it doesn't fight the reduced
+  # replica count above) ---
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: backend-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+      - op: replace
+        path: /spec/maxReplicas
+        value: 3
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: frontend-hpa
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+      - op: replace
+        path: /spec/maxReplicas
+        value: 2
+
+  # --- PDB minAvailable: 2 is impossible to satisfy with replicas: 1 —
+  # a PDB requiring more available pods than exist blocks ALL voluntary
+  # disruption of that single pod forever. Relax to 0 for dev, where
+  # availability during node maintenance simply isn't a real concern. ---
+  - target:
+      kind: PodDisruptionBudget
+      name: backend-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 0
+  - target:
+      kind: PodDisruptionBudget
+      name: frontend-pdb
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 0
+
+  # --- Ingress: dev uses a real hostname pattern but the STAGING
+  # cert-manager issuer (see security/cert-manager-clusterissuer.yaml) to
+  # avoid burning production Let's Encrypt rate limits on every dev deploy ---
+  - target:
+      kind: Ingress
+      name: webapp-ingress
+    patch: |
+      - op: replace
+        path: /metadata/annotations/cert-manager.io~1cluster-issuer
+        value: letsencrypt-staging
+      - op: replace
+        path: /spec/rules/0/host
+        value: dev.webapp.example.com
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: dev.webapp.example.com
+
+  # --- Add a dev-specific marker into frontend-config's runtime-config.json
+  # equivalent data. Note: configMapGenerator's `behavior: merge` only works
+  # against ConfigMaps that were THEMSELVES created by a generator elsewhere
+  # in the resource graph — base's frontend-config is a plain, hand-written
+  # ConfigMap (kubernetes/base/configmap/frontend-configmap.yaml), so a
+  # generator merge here would fail at build time ("id ... does not exist;
+  # cannot merge") — a JSON patch adding a key is the correct tool against
+  # a plain resource. -->
+  - target:
+      kind: ConfigMap
+      name: frontend-config
+    patch: |
+      - op: add
+        path: /data/environment
+        value: dev
+
+# =============================================================================
+# APPLY
+# -----------------------------------------------------------------------------
+#   kubectl apply -k kubernetes/overlays/dev
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kustomize build` fails with "unable to find one of ... in patch
+#    target" for topologySpreadConstraints removal:
+#    -> The base Deployment must actually HAVE that field for a `remove`
+#       JSON patch to succeed — if base's field name/path ever changes,
+#       this patch needs updating alongside it. This is the standard
+#       coupling cost of JSON patches vs. strategic merge patches (which
+#       fail more gracefully on a missing path).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why namespace-per-environment (webapp-dev, webapp-qa, ...) instead of
+#    one namespace with environment-prefixed resource names?
+# A: Namespace boundaries are also RBAC, ResourceQuota, NetworkPolicy, and
+#    Pod Security Standard boundaries (see Namespace/README.md) — isolating
+#    environments by namespace means a dev-scoped ServiceAccount physically
+#    CANNOT touch prod resources even under a misconfiguration, whereas
+#    prefixed names in a shared namespace only provides naming
+#    organization, zero actual isolation.
+# =============================================================================

@@ -1,0 +1,57 @@
+# =============================================================================
+# FILE: Namespace/limitrange.yaml
+# PURPOSE: Per-container/per-pod defaults and guardrails within the
+#          namespace. Complements ResourceQuota (namespace-wide totals).
+# =============================================================================
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: webapp-limitrange
+  namespace: webapp-prod
+spec:
+  limits:
+    - type: Container
+      # Applied automatically to any container that omits requests/limits —
+      # a safety net, NOT a substitute for setting them explicitly in
+      # Deployments (explicit values in kubernetes/base/deployment/*.yaml
+      # always win; this only fires when a manifest forgets to set them).
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      default:
+        cpu: 500m
+        memory: 512Mi
+      # Hard bounds — even an explicit manifest requesting outside this
+      # range is REJECTED at apply time. Prevents one team's Deployment
+      # from requesting 32 CPU and starving every other workload.
+      min:
+        cpu: 50m
+        memory: 64Mi
+      max:
+        cpu: "4"
+        memory: 8Gi
+    - type: PersistentVolumeClaim
+      min:
+        storage: 1Gi
+      max:
+        storage: 100Gi
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `kubectl apply` rejects a Deployment with
+#    "maximum cpu usage per Container is 4, but limit is 8":
+#    -> The manifest's resources.limits.cpu exceeds the LimitRange max.
+#       Either the request is genuinely wrong, or this workload legitimately
+#       needs more — raise the LimitRange max deliberately, don't just bump
+#       the pod (that's the point of the guardrail).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: What happens if a Pod's manifest doesn't set resources.requests at all
+#    in a namespace with this LimitRange?
+# A: The admission controller injects defaultRequest (100m/128Mi) and
+#    default (500m/512Mi limit) automatically — the pod is NOT rejected,
+#    unlike ResourceQuota's stricter "must specify" behavior in some
+#    configurations. LimitRange's whole purpose is to make omission safe.
+# =============================================================================

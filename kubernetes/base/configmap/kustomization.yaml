@@ -1,0 +1,12 @@
+# =============================================================================
+# FILE: kubernetes/base/configmap/kustomization.yaml
+# PURPOSE: Lets `kubernetes/base/kustomization.yaml` pull in this whole
+#          folder with one `resources: [configmap]` line instead of listing
+#          every file, and lets overlays patch individual ConfigMaps by name.
+# =============================================================================
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - backend-configmap.yaml
+  - frontend-configmap.yaml
+  - mysql-configmap.yaml

@@ -1,0 +1,101 @@
+# =============================================================================
+# FILE: monitoring/alertmanager/alertmanager-config.yaml
+# PURPOSE: Real alert routing, kept as its own AlertmanagerConfig CRD
+#          (Prometheus Operator) rather than buried in Helm values, so
+#          changing "who gets paged for what" is a small, reviewable diff
+#          independent of the rest of the monitoring stack's configuration.
+# =============================================================================
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: AlertmanagerConfig
+metadata:
+  name: webapp-alertmanager-config
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+    # Referenced by the root Alertmanager's alertmanagerConfigSelector
+    # (set in kube-prometheus-stack-values.yaml's alertmanager section, or
+    # left default which watches all AlertmanagerConfig objects cluster-wide
+    # depending on chart version — verify with `kubectl get alertmanager
+    # -n monitoring -o yaml | grep -A3 alertmanagerConfigSelector`).
+    release: kube-prometheus-stack
+spec:
+  route:
+    groupBy: ["alertname", "severity"]
+    groupWait: 30s
+    groupInterval: 5m
+    repeatInterval: 4h
+    receiver: "slack-warnings"
+    routes:
+      # Critical alerts page on-call immediately via PagerDuty; everything
+      # else just posts to Slack — severity-based routing is the single
+      # highest-value Alertmanager config decision (nobody should get
+      # paged at 3am for a warning-level PVC-getting-full alert).
+      - matchers:
+          - name: severity
+            value: critical
+            matchType: "="
+        receiver: "pagerduty-critical"
+        continue: true    # ALSO send to Slack for visibility, not just PagerDuty
+      - matchers:
+          - name: severity
+            value: critical
+            matchType: "="
+        receiver: "slack-critical"
+
+  receivers:
+    - name: "slack-warnings"
+      slackConfigs:
+        - apiURL:
+            name: alertmanager-slack-webhook   # references a Secret, never inline
+            key: webhook-url
+          channel: "#webapp-alerts"
+          sendResolved: true
+          title: "{{ .CommonAnnotations.summary }}"
+          text: "{{ .CommonAnnotations.description }}"
+
+    - name: "slack-critical"
+      slackConfigs:
+        - apiURL:
+            name: alertmanager-slack-webhook
+            key: webhook-url
+          channel: "#webapp-critical"
+          sendResolved: true
+
+    - name: "pagerduty-critical"
+      pagerdutyConfigs:
+        - serviceKey:
+            name: alertmanager-pagerduty-key   # references a Secret, never inline
+            key: integration-key
+          severity: critical
+          description: "{{ .CommonAnnotations.summary }}"
+
+# =============================================================================
+# THE SECRETS THIS REFERENCES (create via ESO/Sealed Secrets in real prod,
+# see kubernetes/base/secret/README.md — same discipline applies here):
+#   kubectl create secret generic alertmanager-slack-webhook \
+#     -n webapp-prod --from-literal=webhook-url="https://hooks.slack.com/..."
+#   kubectl create secret generic alertmanager-pagerduty-key \
+#     -n webapp-prod --from-literal=integration-key="..."
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Alerts fire in Prometheus (visible at :9090/alerts) but nothing
+#    arrives in Slack/PagerDuty:
+#    -> Check Alertmanager actually received them:
+#       `kubectl port-forward -n monitoring svc/kube-prometheus-stack-alertmanager 9093`
+#       then http://localhost:9093 — if it's not there, the PrometheusRule
+#       isn't wired to this Alertmanager (label mismatch); if it IS there
+#       but not delivered, check the receiver's Secret reference and
+#       `kubectl logs -n monitoring alertmanager-kube-prometheus-stack-alertmanager-0`.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why route critical alerts to BOTH PagerDuty and Slack (`continue:
+#    true`) instead of just PagerDuty?
+# A: PagerDuty gets the RIGHT PERSON paged; Slack gives the WHOLE TEAM
+#    visibility that an incident is happening, useful for anyone who
+#    happens to be online to jump in, and creates a persisted, searchable
+#    record in the channel independent of PagerDuty's own incident log.
+#    `continue: true` is what allows a SINGLE alert to match multiple
+#    routes instead of stopping at the first match (Alertmanager's default).
+# =============================================================================

@@ -1,0 +1,82 @@
+# =============================================================================
+# FILE: kubernetes/base/networkpolicy/allow-ingress-to-frontend-backend.yaml
+# PURPOSE: The ONLY way external traffic reaches this app: through the
+#          ingress-nginx controller pod (running in its own namespace,
+#          typically ingress-nginx), which then proxies to frontend/backend.
+#          This policy allows exactly that path and nothing else inbound.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-frontend
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              # Requires the ingress-nginx namespace to carry this label —
+              # `kubectl label namespace ingress-nginx
+              # kubernetes.io/metadata.name=ingress-nginx` is automatic on
+              # modern clusters (the label is auto-populated by the API
+              # server since Kubernetes 1.22), so this usually needs no
+              # manual step, just verify it: `kubectl get ns
+              # ingress-nginx --show-labels`.
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080     # frontend container's actual listening port (nginx-unprivileged)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-backend
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 3000
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Ingress returns 504/502 for every request after applying NetworkPolicy:
+#    -> Almost always the namespaceSelector label mismatch. Confirm your
+#       actual ingress controller's namespace name and label:
+#       `kubectl get ns --show-labels | grep ingress`
+#       — some installs use `ingress-nginx`, others a custom namespace name
+#       entirely; this policy's namespaceSelector must match exactly.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why select the ingress controller by namespaceSelector instead of
+#    just allowing all ingress (removing this NetworkPolicy's `from`
+#    scoping)?
+# A: Scoping `from` to specifically the ingress controller's namespace
+#    means ONLY that controller's pods can reach frontend/backend directly
+#    — any other pod in the cluster (a compromised pod in an unrelated
+#    namespace, or a misconfigured debug pod) cannot bypass the Ingress's
+#    TLS termination, rate limiting, and routing rules to hit these Services
+#    directly. Without this scoping, default-deny-all.yaml would still
+#    block cross-namespace traffic by default, but a broader/looser allow
+#    rule here would defeat that protection.
+# =============================================================================

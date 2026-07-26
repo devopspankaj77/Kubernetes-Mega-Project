@@ -1,0 +1,193 @@
+# =============================================================================
+# FILE: monitoring/prometheus/kube-prometheus-stack-values.yaml
+# PURPOSE: Values file for the community "kube-prometheus-stack" Helm chart
+#          — the standard, production way to install Prometheus + Grafana +
+#          Alertmanager + the Prometheus Operator (which is what makes our
+#          ServiceMonitor/PodMonitor/PrometheusRule CRDs actually mean
+#          something) as one coordinated unit, rather than hand-rolling
+#          each component's manifests from scratch.
+#
+# INSTALL:
+#   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+#   helm repo update
+#   helm install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+#     --namespace monitoring --create-namespace \
+#     -f monitoring/prometheus/kube-prometheus-stack-values.yaml
+#
+# NOTE ON RELEASE NAME: "kube-prometheus-stack" above MUST match the
+# `release:` label used throughout kubernetes/base/servicemonitor/*.yaml —
+# the chart's default serviceMonitorSelector only watches ServiceMonitors
+# carrying `release: <this-helm-release-name>`. Renaming the release
+# without updating those labels silently breaks scrape discovery.
+# =============================================================================
+
+# --- Prometheus server ---
+prometheus:
+  prometheusSpec:
+    retention: 15d
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: webapp-fast-ssd    # from kubernetes/base/storage/storageclass.yaml
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 50Gi
+
+    # Only watch ServiceMonitors/PodMonitors/PrometheusRules carrying this
+    # label — the safety valve preventing "some random ServiceMonitor
+    # someone applied in an unrelated namespace silently gets scraped."
+    serviceMonitorSelector:
+      matchLabels:
+        release: kube-prometheus-stack
+    podMonitorSelector:
+      matchLabels:
+        release: kube-prometheus-stack
+    ruleSelector:
+      matchLabels:
+        release: kube-prometheus-stack
+
+    # Allow discovery across ALL namespaces (not just `monitoring`) since
+    # our app's ServiceMonitors live in webapp-prod — without this,
+    # Prometheus Operator only looks in its own namespace by default.
+    serviceMonitorNamespaceSelector: {}
+    podMonitorNamespaceSelector: {}
+    ruleNamespaceSelector: {}
+
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65534
+      fsGroup: 65534
+      seccompProfile:
+        type: RuntimeDefault
+
+# --- Alertmanager ---
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: webapp-fast-ssd
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+  # Real routing/receiver config lives in
+  # monitoring/alertmanager/alertmanager-config.yaml (a separate
+  # AlertmanagerConfig CRD) rather than inline here, so on-call routing
+  # can be reviewed/changed independently of the whole monitoring stack's
+  # Helm values.
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: "default-null"
+      group_by: ["alertname", "namespace"]
+      routes:
+        - matchers:
+            - namespace = "webapp-prod"
+          receiver: "webapp-team"
+          continue: false
+    receivers:
+      - name: "default-null"
+      - name: "webapp-team"
+        # Real webhook/Slack/PagerDuty target is injected via a Secret at
+        # deploy time (never hardcode a webhook URL in a values file that
+        # might be committed to git) — see alertmanager-config.yaml.
+
+# --- Grafana ---
+grafana:
+  adminPassword: "REPLACE_ME_OR_BETTER_USE_ADMIN_PASSWORD_SECRET_BELOW"
+  # Production pattern: reference an existing Secret instead of a plaintext
+  # value in this file.
+  admin:
+    existingSecret: "grafana-admin-credentials"
+    userKey: admin-user
+    passwordKey: admin-password
+
+  persistence:
+    enabled: true
+    storageClassName: webapp-fast-ssd
+    size: 10Gi
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 472         # grafana image's built-in user
+    fsGroup: 472
+
+  # Auto-provision our dashboard (monitoring/grafana/webapp-dashboard.json)
+  # from a ConfigMap instead of manual upload through the UI — the
+  # ConfigMap is created by monitoring/grafana/dashboard-configmap.yaml.
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: "letsencrypt-prod"
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    hosts:
+      - grafana.example.com
+    tls:
+      - secretName: grafana-tls-cert
+        hosts:
+          - grafana.example.com
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `helm install` succeeds but Grafana pod CrashLoopBackOff:
+#    -> Usually the `existingSecret` (grafana-admin-credentials) doesn't
+#       exist yet. Create it BEFORE installing:
+#       kubectl create secret generic grafana-admin-credentials \
+#         -n monitoring --from-literal=admin-user=admin \
+#         --from-literal=admin-password="$(openssl rand -base64 20)"
+#
+# 2. Prometheus targets page never shows our app's ServiceMonitors:
+#    -> Check serviceMonitorNamespaceSelector: {} is actually applied
+#       (empty {} means "all namespaces" — a missing/misconfigured
+#       selector here is the most common reason a ServiceMonitor in
+#       webapp-prod is invisible to a Prometheus installed in monitoring).
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why use the kube-prometheus-stack umbrella chart instead of deploying
+#    Prometheus, Grafana, and Alertmanager as separate, hand-written
+#    manifests?
+# A: The chart bundles the Prometheus Operator, which turns
+#    Prometheus/Alertmanager configuration into declarative Kubernetes
+#    CRDs (ServiceMonitor, PodMonitor, PrometheusRule, AlertmanagerConfig)
+#    that any team can self-service without editing a shared, monolithic
+#    prometheus.yml — the same GitOps/least-privilege benefits Kubernetes
+#    gives workloads generally, applied to the monitoring config itself.
+#    Hand-rolled manifests would require manually managing scrape config
+#    reloads and a single shared config file every team edits, which
+#    doesn't scale operationally.
+# =============================================================================

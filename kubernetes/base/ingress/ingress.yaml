@@ -1,0 +1,146 @@
+# =============================================================================
+# FILE: kubernetes/base/ingress/ingress.yaml
+# PURPOSE: The single external entry point. Terminates TLS, routes by path:
+#          "/"     -> frontend Service
+#          "/api"  -> backend Service
+#          Assumes an nginx-ingress-controller (ingress-nginx) is installed
+#          in-cluster — annotations below are ingress-nginx-specific; swap
+#          for the equivalent annotations if using ALB Controller / Traefik
+#          / Azure Application Gateway Ingress Controller instead (see
+#          notes at the bottom).
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: webapp-ingress
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+
+    # Force HTTP -> HTTPS redirect; never serve the app in plaintext.
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+
+    # cert-manager annotation: automatically requests/renews a Let's
+    # Encrypt certificate for this Ingress's TLS hosts (requires
+    # cert-manager + a ClusterIssuer named "letsencrypt-prod" installed —
+    # see security/cert-manager-clusterissuer.yaml, Phase 6).
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+
+    # Basic hardening at the edge: request size cap, connection timeouts,
+    # and rate limiting to blunt trivial DoS/scraping abuse before it ever
+    # reaches application pods.
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+    nginx.ingress.kubernetes.io/limit-rps: "50"
+
+    # Security headers at the edge (defense in depth alongside the
+    # frontend's own nginx.conf headers — this layer protects even
+    # non-frontend paths like /api).
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "X-Frame-Options: SAMEORIGIN";
+      more_set_headers "X-Content-Type-Options: nosniff";
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - webapp.example.com
+      secretName: webapp-tls-cert   # populated by cert-manager automatically; do NOT hand-create this Secret
+  rules:
+    - host: webapp.example.com
+      http:
+        paths:
+          # /api MUST be listed before / — nginx-ingress evaluates path
+          # rules by longest-prefix match internally regardless of list
+          # order for `Prefix` path type, but keeping the more specific
+          # rule first is still the convention every reviewer expects and
+          # avoids ambiguity with other Ingress controllers that DO care
+          # about order (e.g. some Traefik configurations).
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: backend
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 80
+
+# =============================================================================
+# CLOUD-NATIVE INGRESS CONTROLLER EQUIVALENTS (swap the whole annotation set
+# + ingressClassName; path rules stay the same):
+# -----------------------------------------------------------------------------
+# AWS ALB Ingress Controller:
+#   ingressClassName: alb
+#   annotations:
+#     alb.ingress.kubernetes.io/scheme: internet-facing
+#     alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:...
+#     alb.ingress.kubernetes.io/target-type: ip
+#
+# Azure Application Gateway Ingress Controller (AGIC):
+#   ingressClassName: azure-application-gateway
+#   annotations:
+#     appgw.ingress.kubernetes.io/ssl-redirect: "true"
+#
+# GKE Ingress (GCE):
+#   ingressClassName: gce
+#   annotations:
+#     kubernetes.io/ingress.global-static-ip-name: webapp-ip
+# =============================================================================
+#
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. 404 from the Ingress even though `kubectl get pods` looks healthy:
+#    -> `kubectl describe ingress webapp-ingress` — check the Address field
+#       populated and events; then check the ingress-nginx controller pod
+#       logs for the specific path match it computed. A common cause is a
+#       typo in `host:` not matching the request's Host header exactly.
+#
+# 2. Certificate stuck "pending"/browser shows "not secure":
+#    -> `kubectl describe certificate webapp-tls-cert -n webapp-prod` (a
+#       cert-manager Certificate object is auto-created from the Ingress's
+#       tls block) — usually an HTTP-01 challenge failing because DNS for
+#       webapp.example.com doesn't point at the Ingress's external IP yet,
+#       or a firewall blocks port 80 needed for the ACME challenge.
+#
+# 3. Works over HTTP, redirect loop over HTTPS:
+#    -> Usually double SSL termination — e.g. a cloud load balancer in
+#       front of the Ingress ALSO terminates TLS and forwards plain HTTP,
+#       but ssl-redirect: true still fires expecting to see HTTPS,
+#       creating a loop. Fix by setting the LB to pass through TLS, or use
+#       `nginx.ingress.kubernetes.io/ssl-passthrough` appropriately, or
+#       trust `X-Forwarded-Proto` from the LB instead of ssl-redirect.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Ingress vs Gateway API — what's the difference, and would you pick
+#    Gateway API for a new project today?
+# A: Ingress is a simpler, older API limited mostly to host/path-based HTTP
+#    routing, with controller-specific behavior hidden behind annotations
+#    (as this file demonstrates — the whole config differs per
+#    controller). Gateway API is the newer, more expressive, portable
+#    successor (typed resources for Gateway, HTTPRoute, TCPRoute, traffic
+#    splitting, header-based routing) standardized across controllers
+#    without vendor-specific annotation soup. For a genuinely new
+#    greenfield project many teams now pick Gateway API; Ingress remains
+#    documented here because it's still what the overwhelming majority of
+#    existing production clusters run today.
+#
+# Q: Why must /api be routed before / for path matching to behave as
+#    expected?
+# A: With `pathType: Prefix`, ingress-nginx internally sorts and matches by
+#    LONGEST prefix match, not list order, so strictly this specific
+#    controller doesn't require /api first — but relying on that
+#    controller-specific behavior is fragile. Explicitly ordering
+#    most-specific-first is the portable, review-friendly convention that
+#    behaves correctly across controllers that DO care about declaration
+#    order.
+# =============================================================================

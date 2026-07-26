@@ -1,0 +1,71 @@
+# =============================================================================
+# FILE: kubernetes/base/storage/pv-pvc-static-example.yaml
+# PURPOSE: Illustrates STATIC provisioning (you pre-create the PV, then a
+#          PVC binds to it) as opposed to the DYNAMIC provisioning the
+#          MySQL StatefulSet actually uses via volumeClaimTemplates +
+#          storageclass.yaml.
+#
+#          Static provisioning is for: on-prem clusters without a CSI
+#          driver, pre-existing NFS/SAN volumes you must reuse, or local
+#          Minikube hostPath testing. THE MYSQL STATEFULSET DOES NOT USE
+#          THIS FILE — it's kept here as a reference pattern + for any
+#          future service (e.g. a shared file-upload volume) that needs
+#          static binding. Do not apply this alongside the StatefulSet's
+#          own dynamically-provisioned PVC for the same purpose.
+# =============================================================================
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: shared-uploads-pv
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  capacity:
+    storage: 20Gi
+  accessModes:
+    - ReadWriteMany          # NFS supports RWX; block storage (EBS/PD) does not
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""       # empty string = this PV is NOT dynamically provisioned
+  nfs:
+    server: nfs.internal.example.com
+    path: /exports/webapp-uploads
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-uploads-pvc
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""       # must match the PV exactly to bind statically
+  resources:
+    requests:
+      storage: 20Gi
+  # volumeName pins this PVC to the EXACT PV above, rather than letting the
+  # binding controller pick any PV that satisfies the size/accessMode —
+  # required for static binding to be deterministic.
+  volumeName: shared-uploads-pv
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. PVC stays "Pending", never binds to the static PV:
+#    -> storageClassName must match EXACTLY between PV and PVC, including
+#       both being the empty string "" — a PVC with NO storageClassName
+#       field at all instead gets the cluster's default StorageClass and
+#       will never match a static PV. Set it explicitly to "".
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Static vs dynamic provisioning — when do you still need static?
+# A: Dynamic provisioning (StorageClass + CSI driver) is the norm in cloud
+#    clusters. Static provisioning is still needed when: the storage
+#    already exists and must be reused (a legacy NFS export, a SAN LUN),
+#    the cluster has no CSI driver for that storage type, or you need
+#    ReadWriteMany (shared across nodes) which most block-storage CSI
+#    drivers (EBS, Azure Disk, GCE PD) don't support — only file storage
+#    (NFS, EFS, Azure Files, Filestore) does.
+# =============================================================================

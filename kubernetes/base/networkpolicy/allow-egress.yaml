@@ -1,0 +1,112 @@
+# =============================================================================
+# FILE: kubernetes/base/networkpolicy/allow-egress.yaml
+# PURPOSE: default-deny-all.yaml blocks BOTH ingress AND egress for every
+#          pod. The allow-ingress-to-*.yaml / allow-backend-to-mysql.yaml
+#          policies only open the INGRESS side (the destination pod's
+#          perspective). NetworkPolicy requires the SOURCE pod's egress to
+#          also be explicitly allowed — this file is the other half of
+#          every connection this app needs to make.
+# =============================================================================
+
+# --- DNS: every single pod needs this, or nothing resolves any hostname ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  podSelector: {}          # applies to every pod in the namespace
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53          # TCP fallback for large DNS responses
+---
+# --- Backend -> MySQL (egress side; ingress side is in
+# allow-backend-to-mysql.yaml) ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backend-egress-to-mysql
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mysql
+      ports:
+        - protocol: TCP
+          port: 3306
+---
+# --- Backend -> internet (e.g. third-party APIs, payment gateways).
+# Deliberately its own policy so it's easy to find/tighten/remove per
+# actual integration needs — do NOT widen allow-backend-egress-to-mysql
+# above to cover this; keep concerns separated for auditability. ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backend-egress-https
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        # `- {}` with only a port restriction (no podSelector/
+        # namespaceSelector/ipBlock) means "any destination" — appropriate
+        # here ONLY because it's scoped to port 443 for genuine outbound
+        # third-party API calls. If you know the specific external IP
+        # ranges (e.g. a payment gateway's published CIDR), prefer an
+        # `ipBlock` restriction instead of leaving this fully open on 443.
+        - {}
+      ports:
+        - protocol: TCP
+          port: 443
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. Applied default-deny + ingress-allow policies but backend still can't
+#    reach MySQL:
+#    -> This is exactly why: the ingress-side allow on mysql-pdb... I mean
+#       on the mysql pod (allow-backend-to-mysql.yaml) is necessary but not
+#       sufficient. The SOURCE pod (backend) also needs its egress
+#       explicitly allowed — that's this file's
+#       allow-backend-egress-to-mysql policy. Forgetting one half of an
+#       ingress/egress pair is the single most common NetworkPolicy bug.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why do you need BOTH an ingress policy on the destination pod and an
+#    egress policy on the source pod for one logical connection to work?
+# A: NetworkPolicy evaluates ingress rules against the DESTINATION pod's
+#    matching policies and egress rules against the SOURCE pod's matching
+#    policies independently — a connection is only allowed if BOTH sides
+#    permit it (when both pods are covered by at least one NetworkPolicy
+#    with the relevant policyType). With a default-deny baseline applying
+#    Egress to every pod, source-side egress must always be explicitly
+#    opened alongside destination-side ingress — this is by far the most
+#    common real-world NetworkPolicy debugging session.
+# =============================================================================

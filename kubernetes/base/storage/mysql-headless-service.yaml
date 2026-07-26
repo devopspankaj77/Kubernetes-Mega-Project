@@ -1,0 +1,53 @@
+# =============================================================================
+# FILE: kubernetes/base/storage/mysql-headless-service.yaml
+# PURPOSE: StatefulSets REQUIRE a headless Service (clusterIP: None) to
+#          provide each pod a stable DNS name
+#          (mysql-0.mysql.webapp-prod.svc.cluster.local), independent of
+#          which node it's rescheduled to. This is placed alongside storage
+#          manifests (rather than in kubernetes/base/service/) because it
+#          exists purely to support the StatefulSet's identity guarantee —
+#          it is conceptually part of "how MySQL's storage/identity works,"
+#          not a general app-facing Service. The backend's app-facing
+#          "mysql" ClusterIP Service lives in kubernetes/base/service/.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql-headless
+  namespace: webapp-prod
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: webapp-platform
+spec:
+  clusterIP: None             # headless — this is what makes it StatefulSet-compatible
+  selector:
+    app.kubernetes.io/name: mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+    - name: metrics
+      port: 9104
+      targetPort: 9104
+
+# =============================================================================
+# TROUBLESHOOTING
+# -----------------------------------------------------------------------------
+# 1. `nslookup mysql-0.mysql-headless.webapp-prod.svc.cluster.local` fails
+#    from another pod:
+#    -> Confirm `serviceName: mysql-headless` in the StatefulSet spec
+#       matches this Service's metadata.name EXACTLY — that field is what
+#       wires the pod's subdomain into this specific headless Service's DNS
+#       zone.
+#
+# INTERVIEW QUESTIONS
+# -----------------------------------------------------------------------------
+# Q: Why can't a normal ClusterIP Service provide what a StatefulSet needs?
+# A: A normal Service load-balances across all matching pods behind ONE
+#    virtual IP — you can never address "pod #0 specifically." Stateful
+#    workloads like a database (especially primary/replica MySQL, where
+#    writes MUST go to pod 0) need a STABLE, INDIVIDUAL DNS identity per
+#    pod that survives rescheduling. A headless Service (clusterIP: None)
+#    makes Kubernetes' DNS return individual pod A records
+#    (mysql-0.mysql-headless...) instead of one shared virtual IP.
+# =============================================================================
